@@ -1,0 +1,15 @@
+{
+  "corp": {
+    "label": "CORP",
+    "login": "your-work-github-id",
+    "ident": {
+      "name": "Your Work Name",
+      "email": "12345678+your-work-github-id@users.noreply.github.com"
+    }
+  },
+  "pers": {
+    "label": "PERS",
+    "login": "your-personal-github-id",
+    "ident": null
+  }
+}

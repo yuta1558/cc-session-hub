@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""cc-park: Inspect and safely close tracked Claude Code sessions."""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HOME = Path.home()
+CC_HUB = HOME / ".local" / "bin" / "cc-hub"
+CC_ACTIVE_DIR = HOME / ".cache" / "cc-active"
+SESSIONS_FILE = HOME / ".local" / "share" / "cc-hub" / "sessions.json"
+
+_html_env = os.environ.get("CC_HUB_HTML", "").strip()
+HTML_FILE = Path(os.path.expanduser(_html_env)) if _html_env else (HOME / "ClaudeSessions.html")
+
+_personal_env = os.environ.get("CC_PERSONAL_DIR", "").strip()
+PERSONAL_CONFIG_DIR = (
+    Path(os.path.expanduser(_personal_env)) if _personal_env else (HOME / ".claude-personal")
+)
+DEFAULT_PERSONAL_DIR = HOME / ".claude-personal"
+
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+SAFE_TTY_RE = re.compile(r"^(?:tty[a-zA-Z0-9]+|pts/[0-9]+)$")
+CLAUDE_VERSIONS_PREFIX = str(HOME / ".local" / "share" / "claude" / "versions") + os.sep
+
+
+def clean_single_line(text: str) -> str:
+    return re.sub(
+        r"\s+",
+        " ",
+        "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in (text or "")),
+    ).strip()
+
+
+def normalize_profile(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "default"
+    personal_str = str(PERSONAL_CONFIG_DIR)
+    if (
+        val == "personal"
+        or ".claude-personal" in val
+        or val == personal_str
+        or val.startswith(personal_str.rstrip("/") + "/")
+    ):
+        return "personal"
+    return "default"
+
+
+def is_claude_cli(comm: str) -> bool:
+    c = comm.strip()
+    if not c:
+        return False
+    base = os.path.basename(c)
+    if base == "claude":
+        return True
+    if c.startswith(CLAUDE_VERSIONS_PREFIX):
+        rest = c[len(CLAUDE_VERSIONS_PREFIX):]
+        if rest and os.sep not in rest:
+            return True
+    return False
+
+
+def run_sync() -> bool:
+    if not CC_HUB.is_file():
+        print(f"[cc-park] エラー: {CC_HUB} が見つかりません。", file=sys.stderr)
+        return False
+    cmd = [str(CC_HUB), "sync"] if os.access(CC_HUB, os.X_OK) else [sys.executable, str(CC_HUB), "sync"]
+    res = subprocess.run(cmd, text=True)
+    return res.returncode == 0
+
+
+def load_tracked_sessions() -> Dict[str, Any]:
+    if not SESSIONS_FILE.is_file():
+        return {}
+    try:
+        with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        tracked = data.get("tracked", {})
+        return tracked if isinstance(tracked, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_active_mark(ppid: int) -> Optional[Tuple[str, str, str]]:
+    mark_path = CC_ACTIVE_DIR / str(ppid)
+    if not mark_path.is_file():
+        return None
+    try:
+        with open(mark_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.rstrip("\r\n") for ln in f.readlines()]
+    except OSError:
+        return None
+    cwd = lines[0].strip() if len(lines) >= 1 else ""
+    cfg_dir = lines[1].strip() if len(lines) >= 2 else ""
+    sid = lines[2].strip() if len(lines) >= 3 else ""
+    return (cwd, cfg_dir, sid)
+
+
+def inspect_claude_processes() -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    try:
+        res = subprocess.run(
+            ["/bin/ps", "-Ao", "pid,ppid,tty,comm"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+    except OSError as e:
+        return (None, str(e))
+    except subprocess.SubprocessError as e:
+        return (None, str(e))
+
+    if res.returncode != 0:
+        err = (res.stderr or "").strip() or f"ps exited with code {res.returncode}"
+        return (None, err)
+
+    procs: List[Dict[str, Any]] = []
+    self_pid = os.getpid()
+    self_ppid = os.getppid()
+    for line in res.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid_s, ppid_s, tty, comm = parts
+        if not (pid_s.isdigit() and ppid_s.isdigit()):
+            continue
+        pid = int(pid_s)
+        ppid = int(ppid_s)
+        if pid in (self_pid, self_ppid):
+            continue
+        if not is_claude_cli(comm):
+            continue
+        procs.append(
+            {
+                "pid": pid,
+                "ppid": ppid,
+                "tty": tty.strip(),
+                "comm": comm.strip(),
+            }
+        )
+    return (procs, "")
+
+
+def write_tty_notice(tty_name: str, title: str, profile: str, sid: str) -> bool:
+    if not SAFE_TTY_RE.match(tty_name):
+        return False
+    dev_path = f"/dev/{tty_name}"
+    if not os.path.exists(dev_path):
+        return False
+    clean_title = clean_single_line(title) or f"Session {sid[:8]}"
+    if profile == "personal":
+        if PERSONAL_CONFIG_DIR == DEFAULT_PERSONAL_DIR:
+            cfg_expr = '"$HOME/.claude-personal"'
+        else:
+            cfg_expr = shlex.quote(str(PERSONAL_CONFIG_DIR))
+        resume_cmd = f"CLAUDE_CONFIG_DIR={cfg_expr} claude --resume {sid}"
+    else:
+        resume_cmd = f"claude --resume {sid}"
+    osc_title = f"\033]2;💤 {clean_title}\007"
+    hint_line = f"\r\n\033[90m[cc-park] 💤 {clean_title} — 再開: {resume_cmd}\033[0m\r\n"
+    payload = (osc_title + hint_line).encode("utf-8", errors="replace")
+
+    fd = None
+    try:
+        fd = os.open(dev_path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        os.write(fd, payload)
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def print_summary(
+    tracked_procs: List[Dict[str, Any]],
+    untracked_procs: List[Dict[str, Any]],
+) -> None:
+    print()
+    print(f"=== (a) 退避済み・安全に終了可能な claude セッション ({len(tracked_procs)} 件) ===")
+    if tracked_procs:
+        print(f"{'TTY':<10} {'PID':>7} {'PPID':>7} {'PROF':<6} {'TITLE'}")
+        print("-" * 78)
+        for item in tracked_procs:
+            prof_tag = "PERS" if item["profile"] == "personal" else "CORP"
+            title = item["title"]
+            if len(title) > 48:
+                title = title[:47] + "…"
+            print(
+                f"{item['tty']:<10} {item['pid']:>7} {item['ppid']:>7} "
+                f"{prof_tag:<6} {title}"
+            )
+    else:
+        print("  (該当なし)")
+
+    print()
+    print(f"=== (b) 未追跡の稼働中 claude プロセス — スキップ保護対象 ({len(untracked_procs)} 件) ===")
+    if untracked_procs:
+        print(f"{'TTY':<10} {'PID':>7} {'PPID':>7} {'状態'}")
+        print("-" * 64)
+        for item in untracked_procs:
+            print(
+                f"{item['tty']:<10} {item['pid']:>7} {item['ppid']:>7} "
+                f"スキップ保護対象 ({item['reason']})"
+            )
+    else:
+        print("  (該当なし)")
+    print()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="cc-park",
+        description="Inspect and safely terminate tracked Claude Code sessions while protecting untracked ones.",
+    )
+    parser.add_argument(
+        "--close",
+        action="store_true",
+        help="Send SIGTERM only to tracked claude processes saved in sessions.json.",
+    )
+    parser.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Skip interactive confirmation prompt when using --close.",
+    )
+    args = parser.parse_args()
+
+    run_sync()
+    tracked_map = load_tracked_sessions()
+
+    procs, ps_err = inspect_claude_processes()
+    if procs is None:
+        print(
+            "[cc-park] 注意: ps の実行が許可されない環境（サンドボックス等）のため、"
+            "稼働中の claude プロセスを照合できません。",
+            file=sys.stderr,
+        )
+        if ps_err:
+            print(f"[cc-park] 詳細: {ps_err}", file=sys.stderr)
+        print(
+            f"[cc-park] 退避レジストリ (sessions.json) には現在 {len(tracked_map)} 件が保存されています。"
+            " プロセス確認・終了は Ghostty / zsh から直接実行してください。",
+            file=sys.stderr,
+        )
+        return 1
+
+    tracked_procs: List[Dict[str, Any]] = []
+    untracked_procs: List[Dict[str, Any]] = []
+
+    for proc in procs:
+        ppid = proc["ppid"]
+        mark = read_active_mark(ppid)
+        if mark is None:
+            untracked_procs.append(
+                {**proc, "reason": "cc-active なし"}
+            )
+            continue
+        _, cfg_dir, raw_sid = mark
+        if not UUID_RE.match(raw_sid):
+            untracked_procs.append(
+                {**proc, "reason": "有効な session_id 未記録"}
+            )
+            continue
+        sid = raw_sid.lower()
+        saved = tracked_map.get(sid)
+        if not isinstance(saved, dict):
+            untracked_procs.append(
+                {**proc, "reason": "sessions.json 未保存"}
+            )
+            continue
+        prof = normalize_profile(saved.get("profile") or cfg_dir)
+        title = clean_single_line(saved.get("title") or "") or f"Session {sid[:8]}"
+        tracked_procs.append(
+            {
+                **proc,
+                "sid": sid,
+                "profile": prof,
+                "title": title,
+            }
+        )
+
+    print_summary(tracked_procs, untracked_procs)
+
+    if not args.close:
+        if tracked_procs:
+            print("安全に終了するには: cc-park --close   (確認スキップ: cc-park --close --yes)")
+        return 0
+
+    if not tracked_procs:
+        print("安全に終了できる退避済み claude プロセスはありません。")
+        return 0
+
+    if not args.yes:
+        try:
+            ans = input(
+                f"上記 {len(tracked_procs)} 件の退避済み claude プロセスに SIGTERM を送信して終了しますか？ [y/N]: "
+            )
+        except EOFError:
+            print("\n対話入力が得られないため中止しました（確認スキップは --yes を指定）。")
+            return 1
+        if ans.strip().lower() not in ("y", "yes"):
+            print("キャンセルしました。")
+            return 0
+
+    closed = 0
+    failed = 0
+    for item in tracked_procs:
+        pid = item["pid"]
+        try:
+            os.kill(pid, signal.SIGTERM)
+            closed += 1
+            tty_ok = write_tty_notice(item["tty"], item["title"], item["profile"], item["sid"])
+            tty_note = " (TTY通知済)" if tty_ok else ""
+            print(f"[SIGTERM] PID {pid} ({item['tty']}) — {item['title']}{tty_note}")
+        except ProcessLookupError:
+            print(f"[既終了] PID {pid} ({item['tty']}) — {item['title']}")
+        except PermissionError as e:
+            failed += 1
+            print(f"[権限エラー] PID {pid} ({item['tty']}): {e}", file=sys.stderr)
+
+    print()
+    html_display = "~/ClaudeSessions.html" if HTML_FILE == HOME / "ClaudeSessions.html" else str(HTML_FILE)
+    print(
+        f"完了: {closed} 件終了 / {failed} 件失敗 / {len(untracked_procs)} 件保護スキップ。"
+        f" 一覧: open {html_display}"
+    )
+    return 1 if failed > 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

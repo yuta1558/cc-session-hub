@@ -1,0 +1,6 @@
+{
+  "name": "quick-buttons",
+  "version": "0.1.0",
+  "description": "プロンプト下に「状態」「スクショ」「コピー」「通知」「圧縮」「スリープ防止」「クリア」「Finder」「端末」「メモリ」のボタンを足す",
+  "types": "./types/index.d.ts"
+}

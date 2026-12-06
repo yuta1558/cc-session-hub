@@ -1,0 +1,1940 @@
+#!/usr/bin/env python3
+"""cc-hub: Fast Claude Code session tracker, URL launcher, and HTML hub."""
+
+import argparse
+import datetime
+import fcntl
+import html as html_lib
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+HOME = Path.home()
+CC_ACTIVE_DIR = HOME / ".cache" / "cc-active"
+HUB_DATA_DIR = HOME / ".local" / "share" / "cc-hub"
+LOCK_FILE = HUB_DATA_DIR / ".lock"
+SESSIONS_FILE = HUB_DATA_DIR / "sessions.json"
+CACHE_FILE = HUB_DATA_DIR / "cache.json"
+
+_html_env = os.environ.get("CC_HUB_HTML", "").strip()
+HTML_FILE = Path(os.path.expanduser(_html_env)) if _html_env else (HOME / "ClaudeSessions.html")
+
+_personal_env = os.environ.get("CC_PERSONAL_DIR", "").strip()
+PERSONAL_CONFIG_DIR = (
+    Path(os.path.expanduser(_personal_env)) if _personal_env else (HOME / ".claude-personal")
+)
+DEFAULT_PERSONAL_DIR = HOME / ".claude-personal"
+
+PROFILE_DIRS: Dict[str, Path] = {
+    "default": HOME / ".claude" / "projects",
+    "personal": PERSONAL_CONFIG_DIR / "projects",
+}
+
+RECENT_LIMIT = 100
+HEAD_READ_BYTES = 32768
+TAIL_READ_BYTES = 65536
+SMALL_FILE_THRESHOLD = 98304
+
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+TAG_BLOCK_RE = re.compile(
+    r"<(?:local-command-caveat|command-name|command-message|command-args|"
+    r"local-command-stdout|system-reminder)>.*?</(?:local-command-caveat|"
+    r"command-name|command-message|command-args|local-command-stdout|"
+    r"system-reminder)>",
+    re.DOTALL,
+)
+PASTED_TAG_RE = re.compile(r"</?pasted_content[^>]*>")
+WHITESPACE_RE = re.compile(r"\s+")
+
+
+def normalize_profile(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "default"
+    personal_str = str(PERSONAL_CONFIG_DIR)
+    if (
+        val == "personal"
+        or ".claude-personal" in val
+        or val == personal_str
+        or val.startswith(personal_str.rstrip("/") + "/")
+    ):
+        return "personal"
+    return "default"
+
+
+def is_valid_uuid(val: str) -> bool:
+    return bool(val and UUID_RE.match(val.strip()))
+
+
+def clean_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = TAG_BLOCK_RE.sub(" ", text)
+    cleaned = PASTED_TAG_RE.sub(" ", cleaned)
+    cleaned = WHITESPACE_RE.sub(" ", cleaned).strip()
+    return cleaned
+
+
+def single_line(text: str) -> str:
+    if not text:
+        return ""
+    return WHITESPACE_RE.sub(" ", "".join(ch if ord(ch) >= 32 else " " for ch in text)).strip()
+
+
+def truncate_title(text: str, max_len: int = 60) -> str:
+    s = single_line(text)
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1].rstrip() + "…"
+
+
+def extract_user_text(obj: Dict[str, Any]) -> str:
+    if obj.get("isMeta") is True:
+        return ""
+    msg = obj.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return clean_text(content)
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                t = item.get("text")
+                if isinstance(t, str) and t:
+                    parts.append(t)
+        return clean_text(" ".join(parts))
+    return ""
+
+
+def parse_jsonl_metadata(path: Path, sid: str, st: Optional[os.stat_result] = None) -> Dict[str, Any]:
+    if st is None:
+        st = path.stat()
+    size = int(st.st_size)
+    mtime_ns = int(st.st_mtime_ns)
+    mtime = float(st.st_mtime)
+
+    cwd = ""
+    first_user = ""
+    last_user = ""
+    custom_title = ""
+    ai_title = ""
+    agent_name = ""
+    last_prompt = ""
+    updated_at = ""
+
+    try:
+        with open(path, "rb") as f:
+            if size <= SMALL_FILE_THRESHOLD:
+                chunks: List[Tuple[int, bytes]] = [(0, f.read())]
+            else:
+                head = f.read(HEAD_READ_BYTES)
+                tail_offset = max(0, size - TAIL_READ_BYTES)
+                f.seek(tail_offset)
+                tail = f.read(TAIL_READ_BYTES)
+                chunks = [(0, head), (tail_offset, tail)]
+    except OSError:
+        chunks = []
+
+    for offset, data in chunks:
+        if not data:
+            continue
+        if offset > 0:
+            nl = data.find(b"\n")
+            if nl == -1:
+                continue
+            data = data[nl + 1 :]
+        lines = data.splitlines()
+        if offset == 0 and size > SMALL_FILE_THRESHOLD and not data.endswith(b"\n") and lines:
+            lines = lines[:-1]
+
+        for raw in lines:
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+
+            if not cwd:
+                raw_cwd = obj.get("cwd")
+                if isinstance(raw_cwd, str) and raw_cwd.strip():
+                    cwd = raw_cwd.strip()
+
+            ts = obj.get("timestamp")
+            if isinstance(ts, str) and ts.strip():
+                updated_at = ts.strip()
+
+            rec_type = obj.get("type")
+            if rec_type == "user":
+                ut = extract_user_text(obj)
+                if ut:
+                    if not first_user:
+                        first_user = ut
+                    last_user = ut
+            elif rec_type == "custom-title":
+                v = obj.get("customTitle")
+                if isinstance(v, str) and v.strip():
+                    custom_title = single_line(v)
+            elif rec_type == "ai-title":
+                v = obj.get("aiTitle")
+                if isinstance(v, str) and v.strip():
+                    ai_title = single_line(v)
+            elif rec_type == "agent-name":
+                v = obj.get("agentName")
+                if isinstance(v, str) and v.strip():
+                    agent_name = single_line(v)
+            elif rec_type == "last-prompt":
+                v = obj.get("lastPrompt")
+                if isinstance(v, str) and v.strip():
+                    lp = clean_text(v)
+                    if lp:
+                        last_prompt = lp
+
+    effective_last_prompt = last_prompt or last_user
+    title = compute_title(
+        sid=sid,
+        custom_title=custom_title,
+        ai_title=ai_title,
+        agent_name=agent_name,
+        last_prompt=effective_last_prompt,
+        first_user=first_user,
+    )
+
+    if not updated_at:
+        updated_at = epoch_to_iso(mtime)
+
+    return {
+        "mtime_ns": mtime_ns,
+        "mtime": mtime,
+        "size": size,
+        "cwd": cwd,
+        "title": title,
+        "custom_title": custom_title,
+        "ai_title": ai_title,
+        "agent_name": agent_name,
+        "last_prompt": effective_last_prompt[:280],
+        "first_user": first_user[:280],
+        "updated_at": updated_at,
+    }
+
+
+def compute_title(
+    sid: str,
+    custom_title: str = "",
+    ai_title: str = "",
+    agent_name: str = "",
+    last_prompt: str = "",
+    first_user: str = "",
+) -> str:
+    if custom_title:
+        return single_line(custom_title)
+    if ai_title:
+        return single_line(ai_title)
+    if agent_name:
+        return single_line(agent_name)
+    if last_prompt:
+        return truncate_title(last_prompt, 60)
+    if first_user:
+        return truncate_title(first_user, 60)
+    return "Session " + sid[:8]
+
+
+def epoch_to_iso(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def find_single_jsonl(
+    sid: str, preferred_profile: Optional[str] = None
+) -> Optional[Tuple[str, Path, os.stat_result]]:
+    sid_low = sid.lower()
+    order = ["personal", "default"] if preferred_profile == "personal" else ["default", "personal"]
+    fname = sid_low + ".jsonl"
+    for prof in order:
+        base = PROFILE_DIRS[prof]
+        if not base.is_dir():
+            continue
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    candidate = os.path.join(entry.path, fname)
+                    try:
+                        st = os.stat(candidate)
+                        if os.path.isfile(candidate):
+                            return (prof, Path(candidate), st)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return None
+
+
+def cmd_title(argv: List[str]) -> int:
+    if not argv:
+        return 0
+    raw_sid = argv[0].strip()
+    if not is_valid_uuid(raw_sid):
+        return 0
+    sid = raw_sid.lower()
+    preferred = normalize_profile(argv[1]) if len(argv) >= 2 and argv[1].strip() else None
+
+    found = find_single_jsonl(sid, preferred)
+    if found is not None:
+        _, path, st = found
+        meta = parse_jsonl_metadata(path, sid, st)
+        title = single_line(meta.get("title", ""))
+        if title:
+            print(title)
+            return 0
+
+    if SESSIONS_FILE.is_file():
+        try:
+            with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            tracked = data.get("tracked", {})
+            rec = tracked.get(sid)
+            if isinstance(rec, dict):
+                t = single_line(rec.get("title", ""))
+                if t:
+                    print(t)
+                    return 0
+        except (OSError, ValueError):
+            pass
+    return 0
+
+
+def get_ps_pids() -> Optional[Set[int]]:
+    try:
+        res = subprocess.run(
+            ["/bin/ps", "-Ao", "pid="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode != 0:
+            return None
+        pids: Set[int] = set()
+        for line in res.stdout.splitlines():
+            s = line.strip()
+            if s.isdigit():
+                pids.add(int(s))
+        return pids
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def check_pid_liveness(pid: int, ps_pids: Optional[Set[int]] = None) -> Tuple[bool, str, bool]:
+    """Return (is_alive, liveness_status, confirmed_dead_via_esrch)."""
+    try:
+        os.kill(pid, 0)
+        return (True, "verified_alive", False)
+    except ProcessLookupError:
+        return (False, "dead", True)
+    except PermissionError:
+        if ps_pids is not None:
+            if pid in ps_pids:
+                return (True, "verified_alive", False)
+            return (False, "dead_ps", False)
+        return (True, "sandbox_unknown", False)
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (path.name + "." + str(os.getpid()) + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+def load_json_safe(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def acquire_hub_lock() -> Optional[int]:
+    HUB_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except OSError:
+        return None
+
+
+def release_hub_lock(fd: Optional[int]) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def scan_all_jsonl() -> Dict[Tuple[str, str], Tuple[Path, os.stat_result]]:
+    """Scan only top-level <uuid>.jsonl files under profile projects directories."""
+    index: Dict[Tuple[str, str], Tuple[Path, os.stat_result]] = {}
+    for prof, base in PROFILE_DIRS.items():
+        if not base.is_dir():
+            continue
+        try:
+            with os.scandir(base) as proj_it:
+                for proj in proj_it:
+                    if not proj.is_dir(follow_symlinks=False):
+                        continue
+                    try:
+                        with os.scandir(proj.path) as file_it:
+                            for entry in file_it:
+                                name = entry.name
+                                if not name.endswith(".jsonl"):
+                                    continue
+                                stem = name[:-6]
+                                if not UUID_RE.match(stem):
+                                    continue
+                                try:
+                                    if not entry.is_file(follow_symlinks=False):
+                                        continue
+                                    st = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                sid = stem.lower()
+                                key = (prof, sid)
+                                prev = index.get(key)
+                                if prev is None or st.st_mtime_ns > prev[1].st_mtime_ns:
+                                    index[key] = (Path(entry.path), st)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return index
+
+
+def get_cached_or_parse(
+    cache: Dict[str, Any],
+    path: Path,
+    sid: str,
+    st: os.stat_result,
+) -> Tuple[Dict[str, Any], bool]:
+    key = str(path)
+    mtime_ns = int(st.st_mtime_ns)
+    size = int(st.st_size)
+    cached = cache.get(key)
+    if (
+        isinstance(cached, dict)
+        and cached.get("mtime_ns") == mtime_ns
+        and cached.get("size") == size
+        and "title" in cached
+        and "updated_at" in cached
+    ):
+        return (cached, False)
+    meta = parse_jsonl_metadata(path, sid, st)
+    cache[key] = meta
+    return (meta, True)
+
+
+def read_cc_active_marks(
+    ps_pids: Optional[Set[int]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Path]]:
+    marks: List[Dict[str, Any]] = []
+    confirmed_dead_files: List[Path] = []
+    if not CC_ACTIVE_DIR.is_dir():
+        return (marks, confirmed_dead_files)
+
+    try:
+        entries = list(os.scandir(CC_ACTIVE_DIR))
+    except OSError:
+        return (marks, confirmed_dead_files)
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        fpath = Path(entry.path)
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                lines = [ln.rstrip("\r\n") for ln in f.readlines()]
+        except OSError:
+            continue
+
+        cwd = lines[0].strip() if len(lines) >= 1 else ""
+        cfg_dir = lines[1].strip() if len(lines) >= 2 else ""
+        raw_sid = lines[2].strip() if len(lines) >= 3 else ""
+        prof = normalize_profile(cfg_dir)
+
+        alive, liveness_status, confirmed_dead = check_pid_liveness(pid, ps_pids)
+        if confirmed_dead:
+            confirmed_dead_files.append(fpath)
+
+        if is_valid_uuid(raw_sid):
+            marks.append(
+                {
+                    "pid": pid,
+                    "cwd": cwd,
+                    "cfg_dir": cfg_dir,
+                    "profile": prof,
+                    "sid": raw_sid.lower(),
+                    "alive": alive,
+                    "liveness_status": liveness_status,
+                }
+            )
+    return (marks, confirmed_dead_files)
+
+
+def lookup_jsonl_entry(
+    jsonl_index: Dict[Tuple[str, str], Tuple[Path, os.stat_result]],
+    prof: str,
+    sid: str,
+) -> Optional[Tuple[str, Path, os.stat_result]]:
+    hit = jsonl_index.get((prof, sid))
+    if hit is not None:
+        return (prof, hit[0], hit[1])
+    other = "default" if prof == "personal" else "personal"
+    hit = jsonl_index.get((other, sid))
+    if hit is not None:
+        return (other, hit[0], hit[1])
+    return None
+
+
+def enrich_session_record(
+    sid: str,
+    prof: str,
+    cwd_hint: str,
+    jsonl_index: Dict[Tuple[str, str], Tuple[Path, os.stat_result]],
+    cache: Dict[str, Any],
+    existing: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    hit = lookup_jsonl_entry(jsonl_index, prof, sid)
+    meta: Dict[str, Any] = {}
+    actual_prof = prof
+    jsonl_path_str = ""
+    if hit is not None:
+        actual_prof, path, st = hit
+        jsonl_path_str = str(path)
+        meta, _ = get_cached_or_parse(cache, path, sid, st)
+
+    resolved_cwd = (
+        (meta.get("cwd") or "").strip()
+        or (cwd_hint or "").strip()
+        or ((existing or {}).get("cwd") or "").strip()
+        or str(HOME)
+    )
+    fallback_title = (existing or {}).get("fallback_title", "")
+    title = meta.get("title") or fallback_title or ("Session " + sid[:8])
+    mtime = float(meta.get("mtime") or (existing or {}).get("mtime") or 0.0)
+    updated_at = meta.get("updated_at") or (existing or {}).get("updated_at") or ""
+    if not updated_at and mtime > 0:
+        updated_at = epoch_to_iso(mtime)
+
+    return {
+        "sid": sid,
+        "profile": actual_prof,
+        "cwd": resolved_cwd,
+        "title": title,
+        "custom_title": meta.get("custom_title", (existing or {}).get("custom_title", "")),
+        "ai_title": meta.get("ai_title", (existing or {}).get("ai_title", "")),
+        "agent_name": meta.get("agent_name", (existing or {}).get("agent_name", "")),
+        "last_prompt": meta.get("last_prompt", (existing or {}).get("last_prompt", "")),
+        "first_user": meta.get("first_user", (existing or {}).get("first_user", "")),
+        "jsonl_path": jsonl_path_str or (existing or {}).get("jsonl_path", ""),
+        "mtime": mtime,
+        "updated_at": updated_at,
+    }
+
+
+def render_html(
+    tracked_items: List[Dict[str, Any]],
+    recent_items: List[Dict[str, Any]],
+    generated_at_local: str,
+) -> str:
+    payload = {
+        "generated_at": generated_at_local,
+        "tracked": tracked_items,
+        "recent": recent_items,
+    }
+    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    safe_json = raw_json.replace("</", "<\\/")
+
+    tracked_count = len(tracked_items)
+    active_count = sum(1 for x in tracked_items if x.get("active"))
+    parked_count = tracked_count - active_count
+    recent_count = len(recent_items)
+
+    personal_dir_val = (
+        "$HOME/.claude-personal"
+        if PERSONAL_CONFIG_DIR == DEFAULT_PERSONAL_DIR
+        else str(PERSONAL_CONFIG_DIR)
+    )
+
+    template = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Sessions Hub</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --surface: #131924;
+    --surface-2: #1a2232;
+    --surface-hover: #202a3d;
+    --border: #283347;
+    --border-strong: #3a4a66;
+    --text: #e6edf6;
+    --text-muted: #93a3b8;
+    --text-dim: #6b7c93;
+    --corp-bg: rgba(56, 139, 253, 0.16);
+    --corp-fg: #6cb6ff;
+    --corp-border: rgba(56, 139, 253, 0.35);
+    --pers-bg: rgba(163, 113, 247, 0.16);
+    --pers-fg: #c297ff;
+    --pers-border: rgba(163, 113, 247, 0.35);
+    --live-bg: rgba(46, 160, 67, 0.18);
+    --live-fg: #56d364;
+    --live-border: rgba(46, 160, 67, 0.4);
+    --park-bg: rgba(139, 148, 158, 0.14);
+    --park-fg: #9fb0c4;
+    --park-border: rgba(139, 148, 158, 0.3);
+    --accent: #4c9aff;
+    --accent-hover: #6cb0ff;
+    --pin: #f2cc60;
+    --done: #56d364;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: radial-gradient(circle at top right, #131b2b 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+  .container {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 24px 20px 56px;
+  }
+  header.topbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    margin-bottom: 18px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand h1 {
+    margin: 0 0 6px;
+    font-size: 1.5rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand .meta-row {
+    font-size: 0.82rem;
+    color: var(--text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+  }
+  .cli-tip {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .cli-tip code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: var(--surface-2);
+    color: #b8d7ff;
+    padding: 2px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    font-size: 0.76rem;
+  }
+  .stats-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .stat-pill {
+    font-size: 0.78rem;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+  .stat-pill strong { color: var(--text); font-weight: 600; }
+
+  .tabs-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .tab-btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-muted);
+    padding: 9px 16px;
+    border-radius: 10px;
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    transition: all 0.14s ease;
+  }
+  .tab-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+  .tab-btn.active {
+    background: rgba(76, 154, 255, 0.16);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .tab-count {
+    font-size: 0.76rem;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+  }
+
+  .controls-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px;
+    margin-bottom: 16px;
+  }
+  .search-wrap {
+    flex: 1 1 280px;
+    position: relative;
+  }
+  .search-input {
+    width: 100%;
+    padding: 9px 32px 9px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.9rem;
+    outline: none;
+  }
+  .search-input:focus {
+    border-color: var(--accent);
+  }
+  .search-clear {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    background: none;
+    border: none;
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 0.95rem;
+    display: none;
+  }
+  .search-clear.visible { display: block; }
+
+  .filter-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .seg-btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text-muted);
+    padding: 7px 11px;
+    border-radius: 8px;
+    font-size: 0.81rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .seg-btn:hover { border-color: var(--border-strong); color: var(--text); }
+  .seg-btn.active {
+    background: var(--surface-2);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  select.folder-select {
+    max-width: 240px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.81rem;
+    outline: none;
+  }
+  .result-summary {
+    font-size: 0.82rem;
+    color: var(--text-muted);
+    margin: 0 0 12px 2px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 480px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transition: border-color 0.14s ease, transform 0.12s ease, background 0.14s ease;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+  }
+  .card:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
+  .card.is-pinned {
+    border-color: rgba(242, 204, 96, 0.45);
+  }
+  .card.is-done {
+    opacity: 0.65;
+  }
+
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .badge {
+    font-size: 0.74rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .badge-live { background: var(--live-bg); color: var(--live-fg); border-color: var(--live-border); }
+  .badge-park { background: var(--park-bg); color: var(--park-fg); border-color: var(--park-border); }
+  .badge-corp { background: var(--corp-bg); color: var(--corp-fg); border-color: var(--corp-border); }
+  .badge-pers { background: var(--pers-bg); color: var(--pers-fg); border-color: var(--pers-border); }
+  .badge-done { background: rgba(86, 211, 100, 0.12); color: var(--done); border-color: rgba(86, 211, 100, 0.35); }
+
+  .card-tools {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+  }
+  .icon-btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text-muted);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 0.78rem;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .icon-btn:hover { border-color: var(--border-strong); color: var(--text); }
+  .icon-btn.active-pin { border-color: rgba(242, 204, 96, 0.6); color: var(--pin); background: rgba(242, 204, 96, 0.12); }
+  .icon-btn.active-done { border-color: rgba(86, 211, 100, 0.55); color: var(--done); background: rgba(86, 211, 100, 0.12); }
+
+  .card-title {
+    margin: 0;
+    font-size: 1.04rem;
+    font-weight: 700;
+    color: #fff;
+    line-height: 1.38;
+    word-break: break-word;
+  }
+  .card-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    align-items: center;
+  }
+  .cwd-path {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: #b4c6dc;
+    background: rgba(255, 255, 255, 0.04);
+    padding: 1px 6px;
+    border-radius: 5px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .prompt-preview {
+    margin: 0;
+    font-size: 0.84rem;
+    color: var(--text-muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    min-height: 2.5em;
+    word-break: break-word;
+  }
+
+  .note-box {
+    display: none;
+    gap: 6px;
+    align-items: center;
+  }
+  .note-box.open, .note-box.has-note {
+    display: flex;
+  }
+  .note-input {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 9px;
+    font-size: 0.8rem;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    outline: none;
+  }
+  .note-input:focus { border-color: var(--accent); }
+
+  .card-actions {
+    margin-top: auto;
+    padding-top: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .btn-primary {
+    flex: 1 1 auto;
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #2b6cb0, #3b82f6);
+    color: #fff;
+    text-decoration: none;
+    font-size: 0.84rem;
+    font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    transition: filter 0.14s ease;
+  }
+  .btn-primary:hover { filter: brightness(1.12); }
+
+  .btn-secondary {
+    appearance: none;
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 11px;
+    border-radius: 9px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    font-size: 0.82rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .btn-secondary:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
+  }
+  .btn-secondary.copied {
+    border-color: var(--live-border);
+    color: var(--live-fg);
+    background: var(--live-bg);
+  }
+
+  .empty-state {
+    grid-column: 1 / -1;
+    text-align: center;
+    padding: 48px 20px;
+    color: var(--text-muted);
+    background: var(--surface);
+    border: 1px dashed var(--border);
+    border-radius: 14px;
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header class="topbar">
+    <div class="brand">
+      <h1>Claude Sessions Hub</h1>
+      <div class="meta-row">
+        <span>生成日時: <strong id="gen-time">__GENERATED_AT__</strong></span>
+        <span>UUID単位で安全退避 &amp; Ghostty タブ再開</span>
+      </div>
+      <div class="stats-row">
+        <span class="stat-pill">Tracked: <strong>__TRACKED_COUNT__</strong></span>
+        <span class="stat-pill">🟢 稼働中: <strong>__ACTIVE_COUNT__</strong></span>
+        <span class="stat-pill">💤 退避中: <strong>__PARKED_COUNT__</strong></span>
+        <span class="stat-pill">Recent: <strong>__RECENT_COUNT__</strong></span>
+      </div>
+    </div>
+    <div class="cli-tip">
+      <span>CLI:</span>
+      <code>cc-hub sync</code>
+      <code>cc-open</code>
+      <code>cc-park</code>
+      <code>cc-park --close</code>
+    </div>
+  </header>
+
+  <nav class="tabs-bar" aria-label="Session Views">
+    <button type="button" class="tab-btn active" data-tab="tracked">
+      📌 退避・稼働中セッション (Tracked)
+      <span class="tab-count" id="count-tracked">__TRACKED_COUNT__</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="recent">
+      🕒 最近の全履歴 (Recent)
+      <span class="tab-count" id="count-recent">__RECENT_COUNT__</span>
+    </button>
+  </nav>
+
+  <section class="controls-bar" aria-label="Search and Filters">
+    <div class="search-wrap">
+      <input id="search-input" class="search-input" type="search" placeholder="タイトル・フォルダ・プロンプト・メモ・UUID で検索..." autocomplete="off">
+      <button id="search-clear" class="search-clear" type="button" title="検索をクリア">✕</button>
+    </div>
+
+    <div class="filter-group" id="profile-filters" aria-label="Account Filter">
+      <button type="button" class="seg-btn active" data-profile="all">すべて</button>
+      <button type="button" class="seg-btn" data-profile="default">CORP</button>
+      <button type="button" class="seg-btn" data-profile="personal">PERS</button>
+    </div>
+
+    <div class="filter-group" id="status-filters" aria-label="Status Filter">
+      <button type="button" class="seg-btn active" data-status="all">すべて</button>
+      <button type="button" class="seg-btn" data-status="active">稼働中</button>
+      <button type="button" class="seg-btn" data-status="parked">退避中</button>
+      <button type="button" class="seg-btn" data-status="pinned">⭐ ピン留め</button>
+      <button type="button" class="seg-btn" data-status="archived">アーカイブ表示</button>
+    </div>
+
+    <select id="folder-select" class="folder-select" aria-label="Folder Filter">
+      <option value="">📁 すべてのフォルダ</option>
+    </select>
+  </section>
+
+  <div class="result-summary">
+    <span id="visible-count"></span>
+    <span id="storage-hint">ピン・アーカイブ・メモはこのブラウザに自動保存されます</span>
+  </div>
+
+  <main id="cards-grid" class="grid"></main>
+</div>
+
+<script id="cc-sessions-data" type="application/json">__JSON_DATA__</script>
+<script>
+(function() {
+  "use strict";
+
+  const HOME_PREFIX = __HOME_PREFIX_JSON__;
+  const PERSONAL_DIR = __PERSONAL_DIR_JSON__;
+  const STORAGE_KEY = "cc-hub-meta-v1";
+  const rawEl = document.getElementById("cc-sessions-data");
+  let DATA = { generated_at: "", tracked: [], recent: [] };
+  try {
+    DATA = JSON.parse(rawEl.textContent || "{}");
+  } catch (e) {
+    console.error("Failed to parse session payload", e);
+  }
+
+  let userMeta = {};
+  try {
+    userMeta = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    if (!userMeta || typeof userMeta !== "object") userMeta = {};
+  } catch (e) {
+    userMeta = {};
+  }
+
+  function saveUserMeta() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(userMeta));
+    } catch (e) {}
+  }
+
+  function getMeta(sid) {
+    const m = userMeta[sid];
+    return (m && typeof m === "object") ? m : { pin: false, done: false, note: "" };
+  }
+
+  function setMeta(sid, patch) {
+    const cur = getMeta(sid);
+    const next = Object.assign({}, cur, patch);
+    if (!next.pin && !next.done && !next.note) {
+      delete userMeta[sid];
+    } else {
+      userMeta[sid] = next;
+    }
+    saveUserMeta();
+  }
+
+  const state = {
+    tab: "tracked",
+    query: "",
+    profile: "all",
+    status: "all",
+    folder: "",
+    openNotes: new Set()
+  };
+
+  function shortenPath(p) {
+    if (!p) return "~";
+    if (HOME_PREFIX && p === HOME_PREFIX) return "~";
+    if (HOME_PREFIX && p.startsWith(HOME_PREFIX + "/")) {
+      return "~/" + p.slice(HOME_PREFIX.length + 1);
+    }
+    return p;
+  }
+
+  function shellSingleQuote(str) {
+    return "'" + String(str).replace(/'/g, "'\\''") + "'";
+  }
+
+  function buildResumeCommand(item) {
+    const cdPart = "cd " + shellSingleQuote(item.cwd || HOME_PREFIX || "~");
+    if (item.profile === "personal") {
+      const cfgVal = PERSONAL_DIR === "$HOME/.claude-personal"
+        ? '"$HOME/.claude-personal"'
+        : shellSingleQuote(PERSONAL_DIR);
+      return cdPart + " && CLAUDE_CONFIG_DIR=" + cfgVal + " claude --resume " + item.sid;
+    }
+    return cdPart + " && env -u CLAUDE_CONFIG_DIR claude --resume " + item.sid;
+  }
+
+  function buildLaunchUrl(item) {
+    const params = new URLSearchParams();
+    params.set("sid", item.sid);
+    params.set("profile", item.profile === "personal" ? "personal" : "default");
+    if (item.cwd) params.set("cwd", item.cwd);
+    return "ghostty-claude://resume?" + params.toString();
+  }
+
+  function formatTimestamp(item) {
+    let ms = 0;
+    if (item.updated_at) {
+      const parsed = Date.parse(item.updated_at);
+      if (!Number.isNaN(parsed)) ms = parsed;
+    }
+    if (!ms && item.mtime) {
+      ms = Number(item.mtime) * 1000;
+    }
+    if (!ms) return "日時不明";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    let rel;
+    if (diffSec < 60) rel = "たった今";
+    else if (diffSec < 3600) rel = Math.floor(diffSec / 60) + "分前";
+    else if (diffSec < 86400) rel = Math.floor(diffSec / 3600) + "時間前";
+    else rel = Math.floor(diffSec / 86400) + "日前";
+
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, "0");
+    const abs =
+      d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+      " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+    return rel + " · " + abs;
+  }
+
+  function copyText(text, btn) {
+    const onDone = () => {
+      const orig = btn.dataset.origLabel || btn.textContent;
+      btn.dataset.origLabel = orig;
+      btn.textContent = "✅ コピーしました";
+      btn.classList.add("copied");
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => {
+        btn.textContent = orig;
+        btn.classList.remove("copied");
+      }, 1800);
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(onDone).catch(() => fallbackCopy(text, onDone));
+    } else {
+      fallbackCopy(text, onDone);
+    }
+  }
+
+  function fallbackCopy(text, onDone) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      onDone();
+    } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  function getCurrentList() {
+    return state.tab === "recent" ? (DATA.recent || []) : (DATA.tracked || []);
+  }
+
+  function populateFolderSelect() {
+    const select = document.getElementById("folder-select");
+    const items = getCurrentList();
+    const counts = new Map();
+    for (const item of items) {
+      const cwd = item.cwd || "";
+      if (!cwd) continue;
+      counts.set(cwd, (counts.get(cwd) || 0) + 1);
+    }
+    const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const prev = state.folder;
+    select.innerHTML = "";
+    const optAll = document.createElement("option");
+    optAll.value = "";
+    optAll.textContent = "📁 すべてのフォルダ (" + sorted.length + ")";
+    select.appendChild(optAll);
+    for (const [cwd, cnt] of sorted) {
+      const opt = document.createElement("option");
+      opt.value = cwd;
+      opt.textContent = shortenPath(cwd) + " (" + cnt + ")";
+      select.appendChild(opt);
+    }
+    if (prev && counts.has(prev)) {
+      select.value = prev;
+    } else {
+      state.folder = "";
+      select.value = "";
+    }
+  }
+
+  function filterAndSort() {
+    const items = getCurrentList().slice();
+    const q = state.query.trim().toLowerCase();
+
+    const filtered = items.filter((item) => {
+      const meta = getMeta(item.sid);
+      const isDone = Boolean(meta.done);
+      const isPin = Boolean(meta.pin);
+
+      if (state.status === "archived") {
+        if (!isDone) return false;
+      } else {
+        if (isDone) return false;
+        if (state.status === "active" && !item.active) return false;
+        if (state.status === "parked" && item.active) return false;
+        if (state.status === "pinned" && !isPin) return false;
+      }
+
+      if (state.profile !== "all" && item.profile !== state.profile) return false;
+      if (state.folder && item.cwd !== state.folder) return false;
+
+      if (q) {
+        const hay = [
+          item.title || "",
+          item.cwd || "",
+          shortenPath(item.cwd || ""),
+          item.last_prompt || "",
+          item.first_user || "",
+          item.sid || "",
+          meta.note || ""
+        ].join("\n").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      const ma = getMeta(a.sid);
+      const mb = getMeta(b.sid);
+      if (Boolean(ma.pin) !== Boolean(mb.pin)) return ma.pin ? -1 : 1;
+      if (Boolean(a.active) !== Boolean(b.active)) return a.active ? -1 : 1;
+      const ta = Number(a.mtime || 0);
+      const tb = Number(b.mtime || 0);
+      return tb - ta;
+    });
+
+    return filtered;
+  }
+
+  function renderCards() {
+    const grid = document.getElementById("cards-grid");
+    const list = filterAndSort();
+    const total = getCurrentList().length;
+    document.getElementById("visible-count").textContent =
+      "表示中: " + list.length + " / " + total + " 件";
+
+    grid.innerHTML = "";
+    if (list.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "条件に一致するセッションはありません。検索条件やステータスフィルタを変更してください。";
+      grid.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const item of list) {
+      const meta = getMeta(item.sid);
+      const card = document.createElement("article");
+      card.className = "card" + (meta.pin ? " is-pinned" : "") + (meta.done ? " is-done" : "");
+
+      const head = document.createElement("div");
+      head.className = "card-head";
+
+      const badges = document.createElement("div");
+      badges.className = "badges";
+
+      const stBadge = document.createElement("span");
+      stBadge.className = "badge " + (item.active ? "badge-live" : "badge-park");
+      stBadge.textContent = item.active ? "🟢 稼働中" : "💤 退避中";
+      if (item.active && item.liveness === "sandbox_unknown") {
+        stBadge.title = "サンドボックス内 sync のため EPERM 生存扱い";
+      }
+      badges.appendChild(stBadge);
+
+      const profBadge = document.createElement("span");
+      profBadge.className = "badge " + (item.profile === "personal" ? "badge-pers" : "badge-corp");
+      profBadge.textContent = item.profile === "personal" ? "PERS" : "CORP";
+      badges.appendChild(profBadge);
+
+      if (meta.done) {
+        const doneBadge = document.createElement("span");
+        doneBadge.className = "badge badge-done";
+        doneBadge.textContent = "✅ アーカイブ";
+        badges.appendChild(doneBadge);
+      }
+
+      const tools = document.createElement("div");
+      tools.className = "card-tools";
+
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "icon-btn" + (meta.pin ? " active-pin" : "");
+      pinBtn.textContent = "⭐";
+      pinBtn.title = meta.pin ? "ピン留め解除" : "ピン留め";
+      pinBtn.addEventListener("click", () => {
+        setMeta(item.sid, { pin: !meta.pin });
+        renderCards();
+      });
+
+      const noteBtn = document.createElement("button");
+      noteBtn.type = "button";
+      noteBtn.className = "icon-btn";
+      noteBtn.textContent = "📝";
+      noteBtn.title = "メモを編集";
+
+      const doneBtn = document.createElement("button");
+      doneBtn.type = "button";
+      doneBtn.className = "icon-btn" + (meta.done ? " active-done" : "");
+      doneBtn.textContent = "✅";
+      doneBtn.title = meta.done ? "アーカイブ解除" : "完了（アーカイブ）";
+      doneBtn.addEventListener("click", () => {
+        setMeta(item.sid, { done: !meta.done });
+        renderCards();
+      });
+
+      tools.appendChild(pinBtn);
+      tools.appendChild(noteBtn);
+      tools.appendChild(doneBtn);
+
+      head.appendChild(badges);
+      head.appendChild(tools);
+      card.appendChild(head);
+
+      const titleEl = document.createElement("h2");
+      titleEl.className = "card-title";
+      titleEl.textContent = item.title || ("Session " + item.sid.slice(0, 8));
+      titleEl.title = (item.title || "") + " (" + item.sid + ")";
+      card.appendChild(titleEl);
+
+      const metaRow = document.createElement("div");
+      metaRow.className = "card-meta";
+
+      const cwdEl = document.createElement("span");
+      cwdEl.className = "cwd-path";
+      cwdEl.textContent = shortenPath(item.cwd || "");
+      cwdEl.title = item.cwd || "";
+      metaRow.appendChild(cwdEl);
+
+      const timeEl = document.createElement("span");
+      timeEl.textContent = formatTimestamp(item);
+      timeEl.title = item.updated_at || "";
+      metaRow.appendChild(timeEl);
+
+      card.appendChild(metaRow);
+
+      const promptEl = document.createElement("p");
+      promptEl.className = "prompt-preview";
+      const previewText = item.last_prompt || item.first_user || "(プロンプト記録なし)";
+      promptEl.textContent = previewText;
+      promptEl.title = previewText;
+      card.appendChild(promptEl);
+
+      const noteBox = document.createElement("div");
+      const hasNote = Boolean(meta.note && meta.note.trim());
+      const isNoteOpen = state.openNotes.has(item.sid);
+      noteBox.className = "note-box" + (hasNote ? " has-note" : "") + (isNoteOpen ? " open" : "");
+
+      const noteInput = document.createElement("input");
+      noteInput.type = "text";
+      noteInput.className = "note-input";
+      noteInput.placeholder = "📝 一言メモを入力...";
+      noteInput.value = meta.note || "";
+      noteInput.addEventListener("change", () => {
+        setMeta(item.sid, { note: noteInput.value.trim() });
+        if (!noteInput.value.trim()) state.openNotes.delete(item.sid);
+        renderCards();
+      });
+      noteInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          noteInput.blur();
+        }
+      });
+      noteBox.appendChild(noteInput);
+      card.appendChild(noteBox);
+
+      noteBtn.addEventListener("click", () => {
+        if (state.openNotes.has(item.sid)) {
+          state.openNotes.delete(item.sid);
+        } else {
+          state.openNotes.add(item.sid);
+        }
+        noteBox.classList.toggle("open");
+        if (noteBox.classList.contains("open")) {
+          noteInput.focus();
+        }
+      });
+
+      const actions = document.createElement("div");
+      actions.className = "card-actions";
+
+      const launchLink = document.createElement("a");
+      launchLink.className = "btn-primary";
+      launchLink.href = buildLaunchUrl(item);
+      launchLink.textContent = "▶ Ghostty で再開";
+      actions.appendChild(launchLink);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn-secondary";
+      copyBtn.textContent = "📋 コマンドをコピー";
+      copyBtn.addEventListener("click", () => {
+        copyText(buildResumeCommand(item), copyBtn);
+      });
+      actions.appendChild(copyBtn);
+
+      card.appendChild(actions);
+      frag.appendChild(card);
+    }
+
+    grid.appendChild(frag);
+  }
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.tab = btn.dataset.tab;
+      populateFolderSelect();
+      renderCards();
+    });
+  });
+
+  document.querySelectorAll("#profile-filters .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#profile-filters .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.profile = btn.dataset.profile;
+      renderCards();
+    });
+  });
+
+  document.querySelectorAll("#status-filters .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#status-filters .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.status = btn.dataset.status;
+      renderCards();
+    });
+  });
+
+  const searchInput = document.getElementById("search-input");
+  const searchClear = document.getElementById("search-clear");
+  searchInput.addEventListener("input", () => {
+    state.query = searchInput.value;
+    searchClear.classList.toggle("visible", Boolean(state.query));
+    renderCards();
+  });
+  searchClear.addEventListener("click", () => {
+    searchInput.value = "";
+    state.query = "";
+    searchClear.classList.remove("visible");
+    renderCards();
+    searchInput.focus();
+  });
+
+  document.getElementById("folder-select").addEventListener("change", (ev) => {
+    state.folder = ev.target.value;
+    renderCards();
+  });
+
+  populateFolderSelect();
+  renderCards();
+})();
+</script>
+</body>
+</html>
+"""
+    home_json = json.dumps(str(HOME), ensure_ascii=False)
+    personal_json = json.dumps(personal_dir_val, ensure_ascii=False)
+    out = (
+        template.replace("__GENERATED_AT__", html_lib.escape(generated_at_local))
+        .replace("__TRACKED_COUNT__", str(tracked_count))
+        .replace("__ACTIVE_COUNT__", str(active_count))
+        .replace("__PARKED_COUNT__", str(parked_count))
+        .replace("__RECENT_COUNT__", str(recent_count))
+        .replace("__JSON_DATA__", safe_json)
+        .replace("__HOME_PREFIX_JSON__", home_json)
+        .replace("__PERSONAL_DIR_JSON__", personal_json)
+    )
+    return out
+
+
+def sync_all(
+    quiet: bool = False,
+    register_entry: Optional[Tuple[str, str, str]] = None,
+) -> Dict[str, int]:
+    HUB_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fd = acquire_hub_lock()
+    try:
+        sessions_data = load_json_safe(SESSIONS_FILE, {})
+        tracked: Dict[str, Any] = sessions_data.get("tracked")
+        if not isinstance(tracked, dict):
+            tracked = {}
+        cache: Dict[str, Any] = load_json_safe(CACHE_FILE, {})
+
+        ps_pids = get_ps_pids()
+        marks, confirmed_dead_files = read_cc_active_marks(ps_pids)
+        jsonl_index = scan_all_jsonl()
+        current_iso = now_iso()
+
+        # Recompute live runtime status from current cc-active marks
+        active_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+        for m in marks:
+            sid = m["sid"]
+            if m["alive"]:
+                active_by_sid.setdefault(sid, []).append(m)
+
+            prev = tracked.get(sid)
+            if not isinstance(prev, dict):
+                prev = {
+                    "sid": sid,
+                    "profile": m["profile"],
+                    "cwd": m["cwd"],
+                    "first_seen": current_iso,
+                    "last_seen": current_iso,
+                    "source": "cc-active",
+                }
+                tracked[sid] = prev
+            else:
+                if m["alive"]:
+                    prev["last_seen"] = current_iso
+                if m["profile"]:
+                    prev["profile"] = m["profile"]
+                if m["cwd"]:
+                    prev["cwd"] = m["cwd"]
+
+        # Optional single-session registration (from `cc-hub register`)
+        if register_entry is not None:
+            reg_sid, reg_prof, reg_cwd = register_entry
+            prev = tracked.get(reg_sid)
+            if not isinstance(prev, dict):
+                tracked[reg_sid] = {
+                    "sid": reg_sid,
+                    "profile": reg_prof,
+                    "cwd": reg_cwd,
+                    "first_seen": current_iso,
+                    "last_seen": current_iso,
+                    "source": "register",
+                }
+            else:
+                prev["profile"] = reg_prof
+                if reg_cwd:
+                    prev["cwd"] = reg_cwd
+                prev["last_seen"] = current_iso
+                prev["source"] = prev.get("source") or "register"
+
+        # Prune stale cache entries whose files no longer exist in jsonl_index
+        valid_paths = {str(p) for p, _ in jsonl_index.values()}
+        stale_keys = [k for k in list(cache.keys()) if k not in valid_paths]
+        for k in stale_keys:
+            del cache[k]
+
+        # Enrich ALL tracked sessions
+        tracked_items: List[Dict[str, Any]] = []
+        for sid, rec in list(tracked.items()):
+            if not is_valid_uuid(sid) or not isinstance(rec, dict):
+                continue
+            prof = normalize_profile(rec.get("profile", "default"))
+            cwd_hint = rec.get("cwd", "")
+            enriched = enrich_session_record(
+                sid=sid,
+                prof=prof,
+                cwd_hint=cwd_hint,
+                jsonl_index=jsonl_index,
+                cache=cache,
+                existing=rec,
+            )
+            live_marks = active_by_sid.get(sid, [])
+            is_active = len(live_marks) > 0
+            verified_alive = any(m["liveness_status"] == "verified_alive" for m in live_marks)
+            if not is_active:
+                liveness = "parked"
+            elif verified_alive:
+                liveness = "verified_alive"
+            else:
+                liveness = "sandbox_unknown"
+
+            rec.update(enriched)
+            rec["active"] = is_active
+            rec["verified_alive"] = verified_alive
+            rec["liveness"] = liveness
+            rec["active_pids"] = [m["pid"] for m in live_marks]
+            tracked_items.append(dict(rec))
+
+        # Sort tracked_items: active first, then mtime desc
+        tracked_items.sort(
+            key=lambda x: (1 if x.get("active") else 0, float(x.get("mtime") or 0.0)),
+            reverse=True,
+        )
+
+        # Build Top 100 Recent sessions sorted by st_mtime_ns desc
+        sorted_jsonl = sorted(
+            jsonl_index.items(),
+            key=lambda kv: kv[1][1].st_mtime_ns,
+            reverse=True,
+        )[:RECENT_LIMIT]
+
+        recent_items: List[Dict[str, Any]] = []
+        for (prof, sid), (path, st) in sorted_jsonl:
+            meta, _ = get_cached_or_parse(cache, path, sid, st)
+            t_rec = tracked.get(sid) if isinstance(tracked.get(sid), dict) else None
+            live_marks = active_by_sid.get(sid, [])
+            is_active = len(live_marks) > 0
+            verified_alive = any(m["liveness_status"] == "verified_alive" for m in live_marks)
+            if not is_active:
+                liveness = "parked"
+            elif verified_alive:
+                liveness = "verified_alive"
+            else:
+                liveness = "sandbox_unknown"
+
+            cwd = (meta.get("cwd") or "").strip() or (
+                (t_rec.get("cwd") or "").strip() if t_rec else ""
+            ) or str(HOME)
+            mtime = float(meta.get("mtime") or st.st_mtime)
+            updated_at = meta.get("updated_at") or epoch_to_iso(mtime)
+
+            recent_items.append(
+                {
+                    "sid": sid,
+                    "profile": prof,
+                    "cwd": cwd,
+                    "title": meta.get("title") or ("Session " + sid[:8]),
+                    "last_prompt": meta.get("last_prompt", ""),
+                    "first_user": meta.get("first_user", ""),
+                    "mtime": mtime,
+                    "updated_at": updated_at,
+                    "active": is_active,
+                    "verified_alive": verified_alive,
+                    "liveness": liveness,
+                    "tracked": t_rec is not None,
+                }
+            )
+
+        sessions_out = {
+            "version": 1,
+            "updated_at": current_iso,
+            "tracked": tracked,
+        }
+        atomic_write_text(
+            SESSIONS_FILE,
+            json.dumps(sessions_out, ensure_ascii=False, indent=2),
+        )
+        atomic_write_text(
+            CACHE_FILE,
+            json.dumps(cache, ensure_ascii=False, separators=(",", ":")),
+        )
+
+        # Clean up positively confirmed ProcessLookupError dead cc-active/<pid> files AFTER sessions.json is saved
+        cleaned_dead = 0
+        for dead_path in confirmed_dead_files:
+            try:
+                dead_path.unlink()
+                cleaned_dead += 1
+            except OSError:
+                pass
+
+        local_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        html_str = render_html(tracked_items, recent_items, local_ts)
+        atomic_write_text(HTML_FILE, html_str)
+
+        stats = {
+            "tracked": len(tracked_items),
+            "active": sum(1 for x in tracked_items if x.get("active")),
+            "parked": sum(1 for x in tracked_items if not x.get("active")),
+            "recent": len(recent_items),
+            "cleaned_dead": cleaned_dead,
+        }
+        if not quiet:
+            print(
+                f"cc-hub sync: tracked={stats['tracked']} "
+                f"(active={stats['active']}, parked={stats['parked']}), "
+                f"recent={stats['recent']}, cleaned_dead={stats['cleaned_dead']} -> {HTML_FILE}"
+            )
+        return stats
+    finally:
+        release_hub_lock(lock_fd)
+
+
+def cmd_register(argv: List[str]) -> int:
+    if len(argv) < 2:
+        print("Usage: cc-hub register <sid> <profile> [cwd]", file=sys.stderr)
+        return 1
+    raw_sid = argv[0].strip()
+    if not is_valid_uuid(raw_sid):
+        print(f"Invalid session UUID: {raw_sid}", file=sys.stderr)
+        return 1
+    sid = raw_sid.lower()
+    prof = normalize_profile(argv[1])
+    cwd = argv[2].strip() if len(argv) >= 3 and argv[2].strip() else os.getcwd()
+    sync_all(quiet=True, register_entry=(sid, prof, cwd))
+    return 0
+
+
+APPLESCRIPT_ALREADY_OPEN = """
+display notification "このセッションは既に開いています" with title "Claude Sessions"
+tell application "Ghostty" to activate
+"""
+
+APPLESCRIPT_LAUNCH_TAB = """
+on run argv
+    set targetDir to item 1 of argv
+    set targetSid to item 2 of argv
+    set targetProfile to item 3 of argv
+    set envList to {"CC_LAUNCH_SID=" & targetSid, "CC_LAUNCH_PROFILE=" & targetProfile}
+    tell application "Ghostty"
+        activate
+        set cfg to new surface configuration
+        set initial working directory of cfg to targetDir
+        set environment variables of cfg to envList
+        if (count of windows) > 0 then
+            new tab in front window with configuration cfg
+        else
+            new window with configuration cfg
+        end if
+    end tell
+end run
+"""
+
+
+def has_control_chars(s: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
+
+
+def cmd_open_url(argv: List[str]) -> int:
+    if not argv:
+        print("Usage: cc-hub open-url <url>", file=sys.stderr)
+        return 1
+    raw_url = argv[0].strip()
+    try:
+        parsed = urllib.parse.urlparse(raw_url)
+    except ValueError as e:
+        print(f"Invalid URL: {e}", file=sys.stderr)
+        return 1
+
+    if parsed.scheme.lower() != "ghostty-claude":
+        print(f"Invalid URL scheme: {parsed.scheme}", file=sys.stderr)
+        return 1
+
+    valid_target = (
+        (parsed.netloc == "resume" and parsed.path in ("", "/"))
+        or (parsed.netloc == "" and parsed.path.strip("/") == "resume")
+    )
+    if not valid_target:
+        print(f"Invalid URL action/target: netloc={parsed.netloc!r} path={parsed.path!r}", file=sys.stderr)
+        return 1
+
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    raw_sid = (qs.get("sid") or [""])[0].strip()
+    if not is_valid_uuid(raw_sid):
+        print(f"Invalid or missing session UUID: {raw_sid!r}", file=sys.stderr)
+        return 1
+    sid = raw_sid.lower()
+
+    raw_prof = (qs.get("profile") or ["default"])[0].strip()
+    if raw_prof not in ("default", "personal"):
+        print(f"Invalid profile: {raw_prof!r}", file=sys.stderr)
+        return 1
+    profile = raw_prof
+
+    raw_cwd = (qs.get("cwd") or [""])[0]
+    target_dir = ""
+    if raw_cwd and not has_control_chars(raw_cwd) and os.path.isdir(raw_cwd):
+        target_dir = raw_cwd
+    else:
+        found = find_single_jsonl(sid, profile)
+        if found is not None:
+            _, path, st = found
+            meta = parse_jsonl_metadata(path, sid, st)
+            jsonl_cwd = meta.get("cwd", "")
+            if jsonl_cwd and not has_control_chars(jsonl_cwd) and os.path.isdir(jsonl_cwd):
+                target_dir = jsonl_cwd
+    if not target_dir:
+        target_dir = str(HOME)
+
+    # Duplicate-launch guard: check live cc-active marks for matching sid
+    ps_pids = get_ps_pids()
+    marks, _ = read_cc_active_marks(ps_pids)
+    for m in marks:
+        if m["sid"] == sid and m["alive"]:
+            res = subprocess.run(
+                ["/usr/bin/osascript", "-"],
+                input=APPLESCRIPT_ALREADY_OPEN,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if res.returncode != 0 and res.stderr:
+                print(res.stderr.strip(), file=sys.stderr)
+            return 0
+
+    res = subprocess.run(
+        ["/usr/bin/osascript", "-", target_dir, sid, profile],
+        input=APPLESCRIPT_LAUNCH_TAB,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if res.returncode != 0:
+        if res.stderr:
+            print(res.stderr.strip(), file=sys.stderr)
+        return res.returncode
+    return 0
+
+
+def main() -> int:
+    # Ultra-fast path for `cc-hub title <sid> [profile]`
+    if len(sys.argv) >= 2 and sys.argv[1] == "title":
+        return cmd_title(sys.argv[2:])
+
+    parser = argparse.ArgumentParser(
+        prog="cc-hub",
+        description="Claude Code session hub, metadata cache, HTML dashboard, and Ghostty URL launcher.",
+    )
+    subparsers = parser.add_subparsers(dest="cmd")
+
+    p_sync = subparsers.add_parser("sync", help="Sync cc-active & jsonl sessions and rebuild ~/ClaudeSessions.html")
+    p_sync.add_argument("--quiet", "-q", action="store_true", help="Suppress summary output")
+
+    p_reg = subparsers.add_parser("register", help="Register/update a single session and rebuild HTML")
+    p_reg.add_argument("sid")
+    p_reg.add_argument("profile")
+    p_reg.add_argument("cwd", nargs="?", default="")
+
+    p_title = subparsers.add_parser("title", help="Print display title for a session UUID")
+    p_title.add_argument("sid")
+    p_title.add_argument("profile", nargs="?", default="")
+
+    p_open = subparsers.add_parser("open-url", help="Validate and launch ghostty-claude://resume URL")
+    p_open.add_argument("url")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "sync"
+
+    if cmd == "sync":
+        sync_all(quiet=getattr(args, "quiet", False))
+        return 0
+    if cmd == "register":
+        return cmd_register([args.sid, args.profile, args.cwd])
+    if cmd == "title":
+        return cmd_title([args.sid, args.profile])
+    if cmd == "open-url":
+        return cmd_open_url([args.url])
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

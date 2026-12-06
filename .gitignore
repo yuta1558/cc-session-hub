@@ -1,0 +1,6 @@
+**/.claude-plugin/types/
+.DS_Store
+*.bak*
+*.tmp
+__pycache__/
+*.pyc

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://www.schemastore.org/claude-code-keybindings.json",
+  "$docs": "https://code.claude.com/docs/en/keybindings",
+  "bindings": [
+    {
+      "context": "Chat",
+      "bindings": {
+        "ctrl+x g": "app:toggleDiffNoiseFilter",
+        "ctrl+x ctrl+g": "app:toggleDiffNoiseFilter"
+      }
+    }
+  ]
+}

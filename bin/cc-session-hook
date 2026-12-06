@@ -1,0 +1,8 @@
+#!/bin/sh
+# Claude Codeの会話開始時に、セッションIDを印ファイルの3行目に書く
+[ -n "$CC_MARK_FILE" ] && [ -f "$CC_MARK_FILE" ] || exit 0
+sid=$(tr -d '\n' | sed -n 's/.*"session_id" *: *"\([^"]*\)".*/\1/p')
+[ -n "$sid" ] || exit 0
+{ head -n2 "$CC_MARK_FILE"; echo "$sid"; } > "$CC_MARK_FILE.tmp" && mv "$CC_MARK_FILE.tmp" "$CC_MARK_FILE"
+[ -x "$HOME/.local/bin/cc-hub" ] && ( "$HOME/.local/bin/cc-hub" sync >/dev/null 2>&1 & )
+exit 0

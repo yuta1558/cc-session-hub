@@ -1,0 +1,6 @@
+{
+  "name": "git-account",
+  "version": "0.1.0",
+  "description": "Git と GitHub のアカウントを、仕事（CORP）と個人（PERS）でセッションごとに切り替える",
+  "types": "./types/index.d.ts"
+}
