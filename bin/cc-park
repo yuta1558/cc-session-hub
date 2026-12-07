@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cc-park: Inspect and safely close tracked Claude Code sessions."""
+"""cc-park: Inspect and safely close tracked Claude Code & Antigravity CLI sessions."""
 
 import argparse
 import json
@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 HOME = Path.home()
 CC_HUB = HOME / ".local" / "bin" / "cc-hub"
@@ -25,6 +25,11 @@ PERSONAL_CONFIG_DIR = (
     Path(os.path.expanduser(_personal_env)) if _personal_env else (HOME / ".claude-personal")
 )
 DEFAULT_PERSONAL_DIR = HOME / ".claude-personal"
+
+AGY_DIR = Path(
+    (os.environ.get("CC_AGY_DIR") or "").strip() or (HOME / ".gemini" / "antigravity-cli")
+).expanduser()
+AGY_PRESENCE_DIR = AGY_DIR / "presence"
 
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -45,6 +50,8 @@ def normalize_profile(raw: str) -> str:
     val = (raw or "").strip()
     if not val:
         return "default"
+    if val.lower() == "agy":
+        return "agy"
     personal_str = str(PERSONAL_CONFIG_DIR)
     if (
         val == "personal"
@@ -56,18 +63,20 @@ def normalize_profile(raw: str) -> str:
     return "default"
 
 
-def is_claude_cli(comm: str) -> bool:
+def detect_cli_kind(comm: str) -> Optional[str]:
     c = comm.strip()
     if not c:
-        return False
+        return None
     base = os.path.basename(c)
     if base == "claude":
-        return True
+        return "claude"
+    if base == "agy":
+        return "agy"
     if c.startswith(CLAUDE_VERSIONS_PREFIX):
         rest = c[len(CLAUDE_VERSIONS_PREFIX):]
         if rest and os.sep not in rest:
-            return True
-    return False
+            return "claude"
+    return None
 
 
 def run_sync() -> bool:
@@ -106,7 +115,44 @@ def read_active_mark(ppid: int) -> Optional[Tuple[str, str, str]]:
     return (cwd, cfg_dir, sid)
 
 
-def inspect_claude_processes() -> Tuple[Optional[List[Dict[str, Any]]], str]:
+def detect_agy_sid_via_lsof(pid: int) -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["/usr/sbin/lsof", "-Fn", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or not res.stdout:
+        return None
+
+    expected_dir = os.path.realpath(str(AGY_PRESENCE_DIR)) if AGY_PRESENCE_DIR.exists() else ""
+    for line in res.stdout.splitlines():
+        if not line.startswith("n"):
+            continue
+        path_str = line[1:].strip()
+        if not path_str.endswith(".lock"):
+            continue
+        p = Path(path_str)
+        if p.parent.name != "presence":
+            continue
+        stem = p.stem
+        if not UUID_RE.match(stem):
+            continue
+        if expected_dir:
+            try:
+                if os.path.realpath(str(p.parent)) != expected_dir:
+                    continue
+            except OSError:
+                continue
+        return stem.lower()
+    return None
+
+
+def inspect_cli_processes() -> Tuple[Optional[List[Dict[str, Any]]], Set[int], str]:
     try:
         res = subprocess.run(
             ["/bin/ps", "-Ao", "pid,ppid,tty,comm"],
@@ -116,17 +162,18 @@ def inspect_claude_processes() -> Tuple[Optional[List[Dict[str, Any]]], str]:
             timeout=5,
         )
     except OSError as e:
-        return (None, str(e))
+        return (None, set(), str(e))
     except subprocess.SubprocessError as e:
-        return (None, str(e))
+        return (None, set(), str(e))
 
     if res.returncode != 0:
         err = (res.stderr or "").strip() or f"ps exited with code {res.returncode}"
-        return (None, err)
+        return (None, set(), err)
 
-    procs: List[Dict[str, Any]] = []
+    ppid_map: Dict[int, int] = {}
+    all_rows: List[Tuple[int, int, str, str]] = []
     self_pid = os.getpid()
-    self_ppid = os.getppid()
+
     for line in res.stdout.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -139,19 +186,32 @@ def inspect_claude_processes() -> Tuple[Optional[List[Dict[str, Any]]], str]:
             continue
         pid = int(pid_s)
         ppid = int(ppid_s)
-        if pid in (self_pid, self_ppid):
+        ppid_map[pid] = ppid
+        all_rows.append((pid, ppid, tty.strip(), comm.strip()))
+
+    my_ancestors: Set[int] = set()
+    cur = self_pid
+    while cur > 1 and cur not in my_ancestors:
+        my_ancestors.add(cur)
+        cur = ppid_map.get(cur, 0)
+
+    procs: List[Dict[str, Any]] = []
+    for pid, ppid, tty, comm in all_rows:
+        if pid == self_pid:
             continue
-        if not is_claude_cli(comm):
+        kind = detect_cli_kind(comm)
+        if kind is None:
             continue
         procs.append(
             {
                 "pid": pid,
                 "ppid": ppid,
-                "tty": tty.strip(),
-                "comm": comm.strip(),
+                "tty": tty,
+                "comm": comm,
+                "kind": kind,
             }
         )
-    return (procs, "")
+    return (procs, my_ancestors, "")
 
 
 def write_tty_notice(tty_name: str, title: str, profile: str, sid: str) -> bool:
@@ -161,7 +221,9 @@ def write_tty_notice(tty_name: str, title: str, profile: str, sid: str) -> bool:
     if not os.path.exists(dev_path):
         return False
     clean_title = clean_single_line(title) or f"Session {sid[:8]}"
-    if profile == "personal":
+    if profile == "agy":
+        resume_cmd = f"agy --resume {sid}"
+    elif profile == "personal":
         if PERSONAL_CONFIG_DIR == DEFAULT_PERSONAL_DIR:
             cfg_expr = '"$HOME/.claude-personal"'
         else:
@@ -193,12 +255,13 @@ def print_summary(
     untracked_procs: List[Dict[str, Any]],
 ) -> None:
     print()
-    print(f"=== (a) 退避済み・安全に終了可能な claude セッション ({len(tracked_procs)} 件) ===")
+    print(f"=== (a) 退避済み・安全に終了可能なセッション ({len(tracked_procs)} 件) ===")
     if tracked_procs:
         print(f"{'TTY':<10} {'PID':>7} {'PPID':>7} {'PROF':<6} {'TITLE'}")
         print("-" * 78)
         for item in tracked_procs:
-            prof_tag = "PERS" if item["profile"] == "personal" else "CORP"
+            prof = item["profile"]
+            prof_tag = "AGY" if prof == "agy" else ("PERS" if prof == "personal" else "CORP")
             title = item["title"]
             if len(title) > 48:
                 title = title[:47] + "…"
@@ -210,7 +273,7 @@ def print_summary(
         print("  (該当なし)")
 
     print()
-    print(f"=== (b) 未追跡の稼働中 claude プロセス — スキップ保護対象 ({len(untracked_procs)} 件) ===")
+    print(f"=== (b) 未追跡・保護対象の稼働中 CLI プロセス ({len(untracked_procs)} 件) ===")
     if untracked_procs:
         print(f"{'TTY':<10} {'PID':>7} {'PPID':>7} {'状態'}")
         print("-" * 64)
@@ -227,12 +290,12 @@ def print_summary(
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="cc-park",
-        description="Inspect and safely terminate tracked Claude Code sessions while protecting untracked ones.",
+        description="Inspect and safely terminate tracked Claude Code & Antigravity CLI sessions while protecting untracked ones.",
     )
     parser.add_argument(
         "--close",
         action="store_true",
-        help="Send SIGTERM only to tracked claude processes saved in sessions.json.",
+        help="Send SIGTERM only to tracked claude / agy processes saved in sessions.json.",
     )
     parser.add_argument(
         "--yes",
@@ -245,11 +308,11 @@ def main() -> int:
     run_sync()
     tracked_map = load_tracked_sessions()
 
-    procs, ps_err = inspect_claude_processes()
+    procs, my_ancestors, ps_err = inspect_cli_processes()
     if procs is None:
         print(
             "[cc-park] 注意: ps の実行が許可されない環境（サンドボックス等）のため、"
-            "稼働中の claude プロセスを照合できません。",
+            "稼働中の claude / agy プロセスを照合できません。",
             file=sys.stderr,
         )
         if ps_err:
@@ -265,27 +328,51 @@ def main() -> int:
     untracked_procs: List[Dict[str, Any]] = []
 
     for proc in procs:
+        if proc["pid"] in my_ancestors:
+            untracked_procs.append(
+                {**proc, "reason": "現在の実行元セッション"}
+            )
+            continue
+
         ppid = proc["ppid"]
         mark = read_active_mark(ppid)
-        if mark is None:
+        sid = ""
+        cfg_dir = ""
+
+        if mark is not None:
+            _, cfg_dir, raw_sid = mark
+            if UUID_RE.match(raw_sid):
+                sid = raw_sid.lower()
+            else:
+                untracked_procs.append(
+                    {**proc, "reason": "有効な session_id 未記録"}
+                )
+                continue
+        elif proc["kind"] == "agy":
+            lsof_sid = detect_agy_sid_via_lsof(proc["pid"])
+            if lsof_sid:
+                sid = lsof_sid
+                cfg_dir = "agy"
+            else:
+                untracked_procs.append(
+                    {**proc, "reason": "cc-active / presence.lock なし"}
+                )
+                continue
+        else:
             untracked_procs.append(
                 {**proc, "reason": "cc-active なし"}
             )
             continue
-        _, cfg_dir, raw_sid = mark
-        if not UUID_RE.match(raw_sid):
-            untracked_procs.append(
-                {**proc, "reason": "有効な session_id 未記録"}
-            )
-            continue
-        sid = raw_sid.lower()
+
         saved = tracked_map.get(sid)
         if not isinstance(saved, dict):
             untracked_procs.append(
                 {**proc, "reason": "sessions.json 未保存"}
             )
             continue
-        prof = normalize_profile(saved.get("profile") or cfg_dir)
+
+        default_prof = "agy" if proc["kind"] == "agy" else "default"
+        prof = normalize_profile(saved.get("profile") or cfg_dir or default_prof)
         title = clean_single_line(saved.get("title") or "") or f"Session {sid[:8]}"
         tracked_procs.append(
             {
@@ -304,13 +391,13 @@ def main() -> int:
         return 0
 
     if not tracked_procs:
-        print("安全に終了できる退避済み claude プロセスはありません。")
+        print("安全に終了できる退避済みセッションはありません。")
         return 0
 
     if not args.yes:
         try:
             ans = input(
-                f"上記 {len(tracked_procs)} 件の退避済み claude プロセスに SIGTERM を送信して終了しますか？ [y/N]: "
+                f"上記 {len(tracked_procs)} 件の退避済みセッションに SIGTERM を送信して終了しますか？ [y/N]: "
             )
         except EOFError:
             print("\n対話入力が得られないため中止しました（確認スキップは --yes を指定）。")

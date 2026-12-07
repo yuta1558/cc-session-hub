@@ -11,9 +11,10 @@ usage() {
   cat <<'EOF'
 Usage: ./uninstall.sh [--dry-run] [-h|--help]
 
-Removes GhosttyClaudeLauncher.app, cc-hub/cc-park/cc-session-hook scripts,
+Removes GhosttyClaudeLauncher.app, cc-hub/cc-park/cc-session-hook/cc-agy-hook scripts,
 the cc-session-hub.zsh source line from ~/.zshrc, and cc-session-hub hooks/mods
-references while preserving all Claude Code conversation history (~/.claude*).
+references while preserving all Claude Code (~/.claude*) and Antigravity CLI
+(~/.gemini/antigravity-cli) conversation history.
 
 Options:
   --dry-run   Preview every removal without modifying $HOME
@@ -61,6 +62,7 @@ fi
 remove_path "$HOME/.local/bin/cc-hub"
 remove_path "$HOME/.local/bin/cc-park"
 remove_path "$HOME/.local/bin/cc-session-hook"
+remove_path "$HOME/.local/bin/cc-agy-hook"
 
 # ---- 3. Remove zsh module (keep accounts.json) ---------------------------
 remove_path "$HOME/.config/cc-session-hub/cc-session-hub.zsh"
@@ -188,12 +190,31 @@ for cfg_dir in (home / ".claude", personal_dir):
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, path)
             print(f"[cc-session-hub] cleaned {path}")
+
+agy_hooks_path = home / ".gemini" / "config" / "hooks.json"
+if agy_hooks_path.is_file():
+    try:
+        agy_data = json.loads(agy_hooks_path.read_text(encoding="utf-8"))
+    except Exception:
+        agy_data = None
+    if isinstance(agy_data, dict) and "cc-session-hub" in agy_data:
+        if dry_run:
+            print(f"[cc-session-hub] [dry-run] remove cc-session-hub from {agy_hooks_path}")
+        else:
+            bak = agy_hooks_path.with_name(f"{agy_hooks_path.name}.bak-{ts}")
+            shutil.copy2(agy_hooks_path, bak)
+            print(f"[cc-session-hub] backed up {agy_hooks_path} -> {bak}")
+            del agy_data["cc-session-hub"]
+            tmp = agy_hooks_path.with_name(f"{agy_hooks_path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(agy_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, agy_hooks_path)
+            print(f"[cc-session-hub] cleaned {agy_hooks_path}")
 PY
 fi
 
 print ""
 info "Uninstall complete. Preserved:"
-print "  - Conversation histories: ~/.claude/projects, $PERSONAL_DIR/projects"
+print "  - Conversation histories: ~/.claude/projects, $PERSONAL_DIR/projects, ~/.gemini/antigravity-cli"
 print "  - Account settings:       ~/.config/cc-session-hub/accounts.json (if created)"
 print "  - Session hub state/HTML: ~/.local/share/cc-hub, ~/ClaudeSessions.html"
 print "  - Ghostty config:         ~/.config/ghostty/config (unchanged)"

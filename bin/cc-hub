@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""cc-hub: Fast Claude Code session tracker, URL launcher, and HTML hub."""
+"""cc-hub: Fast Claude Code & Antigravity CLI session tracker, URL launcher, and HTML hub."""
 
 import argparse
 import datetime
+import errno
 import fcntl
 import html as html_lib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import urllib.parse
@@ -30,6 +32,14 @@ PERSONAL_CONFIG_DIR = (
 )
 DEFAULT_PERSONAL_DIR = HOME / ".claude-personal"
 
+AGY_DIR = Path(
+    (os.environ.get("CC_AGY_DIR") or "").strip() or (HOME / ".gemini" / "antigravity-cli")
+).expanduser()
+AGY_DB = AGY_DIR / "conversation_summaries.db"
+AGY_ANNOTATIONS_DIR = AGY_DIR / "annotations"
+AGY_BRAIN_DIR = AGY_DIR / "brain"
+AGY_PRESENCE_DIR = AGY_DIR / "presence"
+
 PROFILE_DIRS: Dict[str, Path] = {
     "default": HOME / ".claude" / "projects",
     "personal": PERSONAL_CONFIG_DIR / "projects",
@@ -38,6 +48,7 @@ PROFILE_DIRS: Dict[str, Path] = {
 RECENT_LIMIT = 100
 HEAD_READ_BYTES = 32768
 TAIL_READ_BYTES = 65536
+AGY_TAIL_READ_BYTES = 32768
 SMALL_FILE_THRESHOLD = 98304
 
 UUID_RE = re.compile(
@@ -50,6 +61,11 @@ TAG_BLOCK_RE = re.compile(
     r"system-reminder)>",
     re.DOTALL,
 )
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+PBTXT_TITLE_RE = re.compile(r'(?:^|[\s{,])title\s*:\s*"((?:[^"\\]|\\.)*)"')
+AGY_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:\s*(Z|[+-]\d{2}:?\d{2}))?"
+)
 PASTED_TAG_RE = re.compile(r"</?pasted_content[^>]*>")
 WHITESPACE_RE = re.compile(r"\s+")
 
@@ -58,6 +74,8 @@ def normalize_profile(raw: str) -> str:
     val = (raw or "").strip()
     if not val:
         return "default"
+    if val.lower() == "agy":
+        return "agy"
     personal_str = str(PERSONAL_CONFIG_DIR)
     if (
         val == "personal"
@@ -86,6 +104,10 @@ def single_line(text: str) -> str:
     if not text:
         return ""
     return WHITESPACE_RE.sub(" ", "".join(ch if ord(ch) >= 32 else " " for ch in text)).strip()
+
+
+def has_control_chars(s: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
 
 
 def truncate_title(text: str, max_len: int = 60) -> str:
@@ -287,6 +309,532 @@ def find_single_jsonl(
     return None
 
 
+def unescape_pbtxt_string(raw: str) -> str:
+    """Decode protobuf text string escapes (including octal UTF-8 bytes) safely."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    simple = {
+        "n": ord("\n"),
+        "r": ord("\r"),
+        "t": ord("\t"),
+        "a": 7,
+        "b": 8,
+        "f": 12,
+        "v": 11,
+        '"': ord('"'),
+        "'": ord("'"),
+        "\\": ord("\\"),
+    }
+    while i < n:
+        ch = raw[i]
+        if ch != "\\" or i + 1 >= n:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif "0" <= nxt <= "7":
+            j = i + 1
+            while j < n and j < i + 4 and "0" <= raw[j] <= "7":
+                j += 1
+            out.append(int(raw[i + 1 : j], 8) & 0xFF)
+            i = j
+        elif nxt == "x" and i + 3 < n:
+            hex_part = raw[i + 2 : i + 4]
+            try:
+                out.append(int(hex_part, 16))
+                i += 4
+                continue
+            except ValueError:
+                out.extend(b"\\x")
+                i += 2
+        elif nxt == "u" and i + 5 < n:
+            hex_part = raw[i + 2 : i + 6]
+            try:
+                out.extend(chr(int(hex_part, 16)).encode("utf-8"))
+                i += 6
+                continue
+            except ValueError:
+                out.extend(b"\\u")
+                i += 2
+        elif nxt == "U" and i + 9 < n:
+            hex_part = raw[i + 2 : i + 10]
+            try:
+                out.extend(chr(int(hex_part, 16)).encode("utf-8"))
+                i += 10
+                continue
+            except ValueError:
+                out.extend(b"\\U")
+                i += 2
+        else:
+            out.extend(nxt.encode("utf-8"))
+            i += 2
+    return out.decode("utf-8", errors="replace")
+
+
+def parse_agy_pbtxt_title(sid: str) -> str:
+    pbtxt_path = AGY_ANNOTATIONS_DIR / f"{sid}.pbtxt"
+    try:
+        if not pbtxt_path.is_file():
+            return ""
+        text = pbtxt_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = PBTXT_TITLE_RE.search(text)
+    if not m:
+        return ""
+    return single_line(unescape_pbtxt_string(m.group(1)))
+
+
+def parse_agy_workspace_uris(raw: Any) -> str:
+    uris: List[str] = []
+    if isinstance(raw, list):
+        uris = [x for x in raw if isinstance(x, str)]
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    uris = [x for x in parsed if isinstance(x, str)]
+                elif isinstance(parsed, str):
+                    uris = [parsed]
+            except ValueError:
+                uris = [s]
+
+    candidates: List[str] = []
+    for uri in uris:
+        u = uri.strip()
+        if not u:
+            continue
+        fs_path = ""
+        if u.startswith("file://"):
+            try:
+                p = urllib.parse.urlparse(u)
+                if p.netloc in ("", "localhost"):
+                    fs_path = urllib.parse.unquote(p.path)
+            except ValueError:
+                continue
+        elif u.startswith("/"):
+            fs_path = u
+        if fs_path and not has_control_chars(fs_path):
+            candidates.append(fs_path)
+
+    for c in candidates:
+        try:
+            if os.path.isdir(c):
+                return c
+        except OSError:
+            continue
+    return candidates[0] if candidates else ""
+
+
+def parse_agy_timestamp(val: Any) -> Tuple[float, str]:
+    if isinstance(val, bool) or val is None:
+        return (0.0, "")
+    if isinstance(val, (int, float)):
+        num = float(val)
+        if num <= 0:
+            return (0.0, "")
+        if num > 1e17:
+            num /= 1e9
+        elif num > 1e14:
+            num /= 1e6
+        elif num > 1e11:
+            num /= 1e3
+        return (num, epoch_to_iso(num))
+
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return (0.0, "")
+        if re.fullmatch(r"\d+(?:\.\d+)?", s):
+            return parse_agy_timestamp(float(s))
+        m = AGY_TS_RE.match(s)
+        if m:
+            date_s, time_s, frac_s, tz_s = m.groups()
+            micros = int((frac_s or "")[:6].ljust(6, "0"))
+            try:
+                dt = datetime.datetime.strptime(f"{date_s} {time_s}", "%Y-%m-%d %H:%M:%S")
+                dt = dt.replace(microsecond=micros)
+                if not tz_s or tz_s == "Z":
+                    tz = datetime.timezone.utc
+                else:
+                    tz_clean = tz_s.replace(":", "")
+                    sign = 1 if tz_clean[0] == "+" else -1
+                    hh = int(tz_clean[1:3])
+                    mm = int(tz_clean[3:5])
+                    tz = datetime.timezone(sign * datetime.timedelta(hours=hh, minutes=mm))
+                dt = dt.replace(tzinfo=tz)
+                epoch = dt.timestamp()
+                return (epoch, epoch_to_iso(epoch))
+            except ValueError:
+                pass
+    return (0.0, "")
+
+
+def parse_agy_transcript(path: Path, st: Optional[os.stat_result] = None) -> Dict[str, Any]:
+    if st is None:
+        st = path.stat()
+    size = int(st.st_size)
+    mtime_ns = int(st.st_mtime_ns)
+    mtime = float(st.st_mtime)
+
+    latest_user_req = ""
+    latest_user_input = ""
+    updated_at = ""
+    data = b""
+    offset = 0
+
+    try:
+        with open(path, "rb") as f:
+            if size <= AGY_TAIL_READ_BYTES:
+                data = f.read()
+            else:
+                offset = max(0, size - AGY_TAIL_READ_BYTES)
+                f.seek(offset)
+                data = f.read(AGY_TAIL_READ_BYTES)
+    except OSError:
+        data = b""
+
+    if data:
+        if offset > 0:
+            nl = data.find(b"\n")
+            if nl != -1:
+                data = data[nl + 1 :]
+        for raw in data.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+
+            ts = obj.get("created_at") or obj.get("timestamp")
+            if isinstance(ts, str) and ts.strip():
+                updated_at = ts.strip()
+
+            content = obj.get("content")
+            if isinstance(content, str) and content:
+                for m in USER_REQUEST_RE.finditer(content):
+                    cleaned = clean_text(m.group(1))
+                    if cleaned:
+                        latest_user_req = cleaned
+                if not latest_user_req and (
+                    obj.get("type") == "USER_INPUT" or obj.get("source") == "USER"
+                ):
+                    cleaned_u = clean_text(content)
+                    if cleaned_u:
+                        latest_user_input = cleaned_u
+
+        if not latest_user_req and not latest_user_input:
+            raw_text = data.decode("utf-8", errors="replace")
+            for m in USER_REQUEST_RE.finditer(raw_text):
+                cleaned = clean_text(m.group(1).replace("\\n", " "))
+                if cleaned:
+                    latest_user_req = cleaned
+
+    last_prompt = latest_user_req or latest_user_input
+    if not updated_at:
+        updated_at = epoch_to_iso(mtime)
+
+    return {
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "mtime": mtime,
+        "last_prompt": last_prompt[:280],
+        "updated_at": updated_at,
+    }
+
+
+def get_cached_or_parse_agy_transcript(
+    cache: Dict[str, Any],
+    path: Path,
+    st: os.stat_result,
+) -> Dict[str, Any]:
+    key = str(path)
+    mtime_ns = int(st.st_mtime_ns)
+    size = int(st.st_size)
+    cached = cache.get(key)
+    if (
+        isinstance(cached, dict)
+        and cached.get("mtime_ns") == mtime_ns
+        and cached.get("size") == size
+        and "last_prompt" in cached
+    ):
+        return cached
+    meta = parse_agy_transcript(path, st)
+    cache[key] = meta
+    return meta
+
+
+def is_agy_presence_locked(sid: str) -> bool:
+    if not is_valid_uuid(sid):
+        return False
+    lock_path = AGY_PRESENCE_DIR / f"{sid.lower()}.lock"
+    try:
+        if not lock_path.is_file():
+            return False
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        return False
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError as e:
+        if e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return True
+        return False
+    else:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def scan_agy_presence_locks() -> Set[str]:
+    live_sids: Set[str] = set()
+    try:
+        if not AGY_PRESENCE_DIR.is_dir():
+            return live_sids
+        with os.scandir(AGY_PRESENCE_DIR) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".lock"):
+                    continue
+                stem = name[:-5]
+                if not UUID_RE.match(stem):
+                    continue
+                sid = stem.lower()
+                if is_agy_presence_locked(sid):
+                    live_sids.add(sid)
+    except OSError:
+        pass
+    return live_sids
+
+
+def build_agy_meta(
+    sid: str,
+    db_title: str = "",
+    db_preview: str = "",
+    workspace_uris: Any = None,
+    last_modified_time: Any = None,
+    last_user_input_time: Any = None,
+    cache: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Optional[Path]]:
+    custom_title = parse_agy_pbtxt_title(sid)
+    cwd = parse_agy_workspace_uris(workspace_uris)
+
+    transcript_path = AGY_BRAIN_DIR / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    tr_meta: Dict[str, Any] = {}
+    used_tr_path: Optional[Path] = None
+    try:
+        if transcript_path.is_file():
+            st = transcript_path.stat()
+            used_tr_path = transcript_path
+            if cache is not None:
+                tr_meta = get_cached_or_parse_agy_transcript(cache, transcript_path, st)
+            else:
+                tr_meta = parse_agy_transcript(transcript_path, st)
+    except OSError:
+        pass
+
+    ai_title = single_line(db_title)
+    preview_clean = clean_text(db_preview)
+    last_prompt = (tr_meta.get("last_prompt") or "").strip() or preview_clean[:280]
+
+    mtime, updated_at = parse_agy_timestamp(last_modified_time)
+    if mtime <= 0:
+        mtime, updated_at = parse_agy_timestamp(last_user_input_time)
+    if mtime <= 0 and tr_meta.get("mtime"):
+        mtime = float(tr_meta.get("mtime") or 0.0)
+        updated_at = tr_meta.get("updated_at") or ""
+    if not updated_at and mtime > 0:
+        updated_at = epoch_to_iso(mtime)
+
+    title = compute_title(
+        sid=sid,
+        custom_title=custom_title,
+        ai_title=ai_title,
+        last_prompt=last_prompt,
+    )
+
+    return (
+        {
+            "sid": sid,
+            "profile": "agy",
+            "cwd": cwd,
+            "title": title,
+            "custom_title": custom_title,
+            "ai_title": ai_title,
+            "agent_name": "",
+            "last_prompt": last_prompt,
+            "first_user": "",
+            "jsonl_path": str(used_tr_path) if used_tr_path else "",
+            "mtime": mtime,
+            "updated_at": updated_at,
+        },
+        used_tr_path,
+    )
+
+
+def _open_agy_db_ro() -> Optional[sqlite3.Connection]:
+    try:
+        if not AGY_DB.is_file():
+            return None
+        db_uri = Path(os.path.abspath(str(AGY_DB))).as_uri() + "?mode=ro"
+        return sqlite3.connect(db_uri, uri=True, timeout=1.0)
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+
+
+def find_single_agy(
+    sid: str, cache: Optional[Dict[str, Any]] = None
+) -> Optional[Dict[str, Any]]:
+    sid_low = sid.lower()
+    row_data: Optional[Dict[str, Any]] = None
+
+    con = _open_agy_db_ro()
+    if con is not None:
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)")}
+            if "conversation_id" in cols:
+                want = [
+                    "title",
+                    "preview",
+                    "workspace_uris",
+                    "last_modified_time",
+                    "last_user_input_time",
+                ]
+                sel = [c for c in want if c in cols]
+                if sel:
+                    sql = (
+                        f"SELECT {', '.join(sel)} FROM conversation_summaries "
+                        "WHERE conversation_id = ? LIMIT 1"
+                    )
+                    row = con.execute(sql, (sid_low,)).fetchone()
+                    if row is not None:
+                        row_data = dict(zip(sel, row))
+        except (OSError, sqlite3.Error):
+            pass
+        finally:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+    pbtxt_exists = False
+    tr_exists = False
+    try:
+        pbtxt_exists = (AGY_ANNOTATIONS_DIR / f"{sid_low}.pbtxt").is_file()
+        tr_exists = (
+            AGY_BRAIN_DIR / sid_low / ".system_generated" / "logs" / "transcript.jsonl"
+        ).is_file()
+    except OSError:
+        pass
+
+    if row_data is None and not pbtxt_exists and not tr_exists:
+        return None
+
+    meta, _ = build_agy_meta(
+        sid=sid_low,
+        db_title=str((row_data or {}).get("title") or ""),
+        db_preview=str((row_data or {}).get("preview") or ""),
+        workspace_uris=(row_data or {}).get("workspace_uris"),
+        last_modified_time=(row_data or {}).get("last_modified_time"),
+        last_user_input_time=(row_data or {}).get("last_user_input_time"),
+        cache=cache,
+    )
+    return meta
+
+
+def scan_agy_sessions(
+    cache: Dict[str, Any],
+) -> Tuple[Dict[str, Dict[str, Any]], Set[str], bool, Set[str]]:
+    agy_sessions: Dict[str, Dict[str, Any]] = {}
+    agy_live_sids = scan_agy_presence_locks()
+    agy_db_ok = False
+    valid_paths: Set[str] = set()
+
+    con = _open_agy_db_ro()
+    if con is not None:
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)")}
+            if "conversation_id" in cols:
+                want = [
+                    "conversation_id",
+                    "title",
+                    "preview",
+                    "workspace_uris",
+                    "last_modified_time",
+                    "last_user_input_time",
+                ]
+                sel = [c for c in want if c in cols]
+                where_parts = ["conversation_id != ''"]
+                if "parent_conversation_id" in cols:
+                    where_parts.insert(0, "parent_conversation_id = ''")
+                if "nesting_depth" in cols:
+                    where_parts.insert(1, "nesting_depth = 0")
+                if "killed" in cols:
+                    where_parts.insert(2, "killed = 0")
+                order_sql = (
+                    " ORDER BY last_modified_time DESC" if "last_modified_time" in cols else ""
+                )
+                sql = (
+                    f"SELECT {', '.join(sel)} FROM conversation_summaries "
+                    f"WHERE {' AND '.join(where_parts)}{order_sql}"
+                )
+                rows = con.execute(sql).fetchall()
+                agy_db_ok = True
+                for row in rows:
+                    rec = dict(zip(sel, row))
+                    raw_sid = str(rec.get("conversation_id") or "").strip()
+                    if not UUID_RE.match(raw_sid):
+                        continue
+                    sid = raw_sid.lower()
+                    meta, tr_path = build_agy_meta(
+                        sid=sid,
+                        db_title=str(rec.get("title") or ""),
+                        db_preview=str(rec.get("preview") or ""),
+                        workspace_uris=rec.get("workspace_uris"),
+                        last_modified_time=rec.get("last_modified_time"),
+                        last_user_input_time=rec.get("last_user_input_time"),
+                        cache=cache,
+                    )
+                    agy_sessions[sid] = meta
+                    if tr_path is not None:
+                        valid_paths.add(str(tr_path))
+        except (OSError, sqlite3.Error):
+            pass
+        finally:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+    for sid in agy_live_sids:
+        if sid not in agy_sessions:
+            meta, tr_path = build_agy_meta(sid=sid, cache=cache)
+            agy_sessions[sid] = meta
+            if tr_path is not None:
+                valid_paths.add(str(tr_path))
+
+    return (agy_sessions, agy_live_sids, agy_db_ok, valid_paths)
+
+
 def cmd_title(argv: List[str]) -> int:
     if not argv:
         return 0
@@ -296,14 +844,29 @@ def cmd_title(argv: List[str]) -> int:
     sid = raw_sid.lower()
     preferred = normalize_profile(argv[1]) if len(argv) >= 2 and argv[1].strip() else None
 
-    found = find_single_jsonl(sid, preferred)
-    if found is not None:
-        _, path, st = found
-        meta = parse_jsonl_metadata(path, sid, st)
-        title = single_line(meta.get("title", ""))
-        if title:
-            print(title)
-            return 0
+    if preferred == "agy":
+        agy_meta = find_single_agy(sid)
+        if agy_meta is not None:
+            t = single_line(agy_meta.get("title", ""))
+            if t:
+                print(t)
+                return 0
+    else:
+        found = find_single_jsonl(sid, preferred)
+        if found is not None:
+            _, path, st = found
+            meta = parse_jsonl_metadata(path, sid, st)
+            title = single_line(meta.get("title", ""))
+            if title:
+                print(title)
+                return 0
+        if preferred is None:
+            agy_meta = find_single_agy(sid)
+            if agy_meta is not None:
+                t = single_line(agy_meta.get("title", ""))
+                if t:
+                    print(t)
+                    return 0
 
     if SESSIONS_FILE.is_file():
         try:
@@ -530,15 +1093,26 @@ def enrich_session_record(
     jsonl_index: Dict[Tuple[str, str], Tuple[Path, os.stat_result]],
     cache: Dict[str, Any],
     existing: Optional[Dict[str, Any]] = None,
+    agy_sessions: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    hit = lookup_jsonl_entry(jsonl_index, prof, sid)
     meta: Dict[str, Any] = {}
     actual_prof = prof
     jsonl_path_str = ""
-    if hit is not None:
-        actual_prof, path, st = hit
-        jsonl_path_str = str(path)
-        meta, _ = get_cached_or_parse(cache, path, sid, st)
+
+    if prof == "agy":
+        if agy_sessions and sid in agy_sessions:
+            meta = agy_sessions[sid]
+            jsonl_path_str = meta.get("jsonl_path", "")
+    else:
+        hit = lookup_jsonl_entry(jsonl_index, prof, sid)
+        if hit is not None:
+            actual_prof, path, st = hit
+            jsonl_path_str = str(path)
+            meta, _ = get_cached_or_parse(cache, path, sid, st)
+        elif agy_sessions and sid in agy_sessions:
+            actual_prof = "agy"
+            meta = agy_sessions[sid]
+            jsonl_path_str = meta.get("jsonl_path", "")
 
     resolved_cwd = (
         (meta.get("cwd") or "").strip()
@@ -546,23 +1120,25 @@ def enrich_session_record(
         or ((existing or {}).get("cwd") or "").strip()
         or str(HOME)
     )
-    fallback_title = (existing or {}).get("fallback_title", "")
+    fallback_title = (existing or {}).get("fallback_title", "") or (existing or {}).get("title", "")
     title = meta.get("title") or fallback_title or ("Session " + sid[:8])
     mtime = float(meta.get("mtime") or (existing or {}).get("mtime") or 0.0)
     updated_at = meta.get("updated_at") or (existing or {}).get("updated_at") or ""
     if not updated_at and mtime > 0:
         updated_at = epoch_to_iso(mtime)
 
+    last_prompt = meta.get("last_prompt") or (existing or {}).get("last_prompt", "")
+
     return {
         "sid": sid,
         "profile": actual_prof,
         "cwd": resolved_cwd,
         "title": title,
-        "custom_title": meta.get("custom_title", (existing or {}).get("custom_title", "")),
-        "ai_title": meta.get("ai_title", (existing or {}).get("ai_title", "")),
-        "agent_name": meta.get("agent_name", (existing or {}).get("agent_name", "")),
-        "last_prompt": meta.get("last_prompt", (existing or {}).get("last_prompt", "")),
-        "first_user": meta.get("first_user", (existing or {}).get("first_user", "")),
+        "custom_title": meta.get("custom_title") or (existing or {}).get("custom_title", ""),
+        "ai_title": meta.get("ai_title") or (existing or {}).get("ai_title", ""),
+        "agent_name": meta.get("agent_name") or (existing or {}).get("agent_name", ""),
+        "last_prompt": last_prompt,
+        "first_user": meta.get("first_user") or (existing or {}).get("first_user", ""),
         "jsonl_path": jsonl_path_str or (existing or {}).get("jsonl_path", ""),
         "mtime": mtime,
         "updated_at": updated_at,
@@ -616,6 +1192,9 @@ def render_html(
     --pers-bg: rgba(163, 113, 247, 0.16);
     --pers-fg: #c297ff;
     --pers-border: rgba(163, 113, 247, 0.35);
+    --agy-bg: rgba(16, 185, 129, 0.16);
+    --agy-fg: #34d399;
+    --agy-border: rgba(16, 185, 129, 0.38);
     --live-bg: rgba(46, 160, 67, 0.18);
     --live-fg: #56d364;
     --live-border: rgba(46, 160, 67, 0.4);
@@ -885,6 +1464,7 @@ def render_html(
   .badge-park { background: var(--park-bg); color: var(--park-fg); border-color: var(--park-border); }
   .badge-corp { background: var(--corp-bg); color: var(--corp-fg); border-color: var(--corp-border); }
   .badge-pers { background: var(--pers-bg); color: var(--pers-fg); border-color: var(--pers-border); }
+  .badge-agy { background: var(--agy-bg); color: var(--agy-fg); border-color: var(--agy-border); }
   .badge-done { background: rgba(86, 211, 100, 0.12); color: var(--done); border-color: rgba(86, 211, 100, 0.35); }
 
   .card-tools {
@@ -1075,6 +1655,7 @@ def render_html(
       <button type="button" class="seg-btn active" data-profile="all">すべて</button>
       <button type="button" class="seg-btn" data-profile="default">CORP</button>
       <button type="button" class="seg-btn" data-profile="personal">PERS</button>
+      <button type="button" class="seg-btn" data-profile="agy">AGY</button>
     </div>
 
     <div class="filter-group" id="status-filters" aria-label="Status Filter">
@@ -1168,6 +1749,9 @@ def render_html(
 
   function buildResumeCommand(item) {
     const cdPart = "cd " + shellSingleQuote(item.cwd || HOME_PREFIX || "~");
+    if (item.profile === "agy") {
+      return cdPart + " && agy --resume " + item.sid;
+    }
     if (item.profile === "personal") {
       const cfgVal = PERSONAL_DIR === "$HOME/.claude-personal"
         ? '"$HOME/.claude-personal"'
@@ -1180,7 +1764,8 @@ def render_html(
   function buildLaunchUrl(item) {
     const params = new URLSearchParams();
     params.set("sid", item.sid);
-    params.set("profile", item.profile === "personal" ? "personal" : "default");
+    const prof = (item.profile === "personal" || item.profile === "agy") ? item.profile : "default";
+    params.set("profile", prof);
     if (item.cwd) params.set("cwd", item.cwd);
     return "ghostty-claude://resume?" + params.toString();
   }
@@ -1364,8 +1949,16 @@ def render_html(
       badges.appendChild(stBadge);
 
       const profBadge = document.createElement("span");
-      profBadge.className = "badge " + (item.profile === "personal" ? "badge-pers" : "badge-corp");
-      profBadge.textContent = item.profile === "personal" ? "PERS" : "CORP";
+      if (item.profile === "agy") {
+        profBadge.className = "badge badge-agy";
+        profBadge.textContent = "AGY";
+      } else if (item.profile === "personal") {
+        profBadge.className = "badge badge-pers";
+        profBadge.textContent = "PERS";
+      } else {
+        profBadge.className = "badge badge-corp";
+        profBadge.textContent = "CORP";
+      }
       badges.appendChild(profBadge);
 
       if (meta.done) {
@@ -1571,6 +2164,26 @@ def render_html(
     return out
 
 
+def _resolve_liveness(
+    sid: str,
+    active_by_sid: Dict[str, List[Dict[str, Any]]],
+    agy_live_sids: Set[str],
+) -> Tuple[bool, bool, str, List[int]]:
+    live_marks = active_by_sid.get(sid, [])
+    has_presence = sid in agy_live_sids
+    is_active = len(live_marks) > 0 or has_presence
+    verified_alive = (
+        any(m["liveness_status"] == "verified_alive" for m in live_marks) or has_presence
+    )
+    if not is_active:
+        liveness = "parked"
+    elif verified_alive:
+        liveness = "verified_alive"
+    else:
+        liveness = "sandbox_unknown"
+    return (is_active, verified_alive, liveness, [m["pid"] for m in live_marks])
+
+
 def sync_all(
     quiet: bool = False,
     register_entry: Optional[Tuple[str, str, str]] = None,
@@ -1582,11 +2195,13 @@ def sync_all(
         tracked: Dict[str, Any] = sessions_data.get("tracked")
         if not isinstance(tracked, dict):
             tracked = {}
+        agy_initial_imported = bool(sessions_data.get("agy_initial_imported", False))
         cache: Dict[str, Any] = load_json_safe(CACHE_FILE, {})
 
         ps_pids = get_ps_pids()
         marks, confirmed_dead_files = read_cc_active_marks(ps_pids)
         jsonl_index = scan_all_jsonl()
+        agy_sessions, agy_live_sids, agy_db_ok, agy_valid_paths = scan_agy_sessions(cache)
         current_iso = now_iso()
 
         # Recompute live runtime status from current cc-active marks
@@ -1615,6 +2230,40 @@ def sync_all(
                 if m["cwd"]:
                     prev["cwd"] = m["cwd"]
 
+        # One-time initial import of existing top-level AGY conversations
+        if not agy_initial_imported and agy_db_ok:
+            for sid, agy_meta in agy_sessions.items():
+                if sid not in tracked or not isinstance(tracked.get(sid), dict):
+                    tracked[sid] = {
+                        "sid": sid,
+                        "profile": "agy",
+                        "cwd": agy_meta.get("cwd", ""),
+                        "first_seen": current_iso,
+                        "last_seen": agy_meta.get("updated_at") or current_iso,
+                        "source": "agy-import",
+                    }
+            agy_initial_imported = True
+
+        # Always track any AGY conversation holding an active presence/<sid>.lock
+        for sid in agy_live_sids:
+            agy_meta = agy_sessions.get(sid, {})
+            prev = tracked.get(sid)
+            if not isinstance(prev, dict):
+                tracked[sid] = {
+                    "sid": sid,
+                    "profile": "agy",
+                    "cwd": agy_meta.get("cwd", ""),
+                    "first_seen": current_iso,
+                    "last_seen": current_iso,
+                    "source": "agy-presence",
+                }
+            else:
+                prev["last_seen"] = current_iso
+                if not prev.get("profile"):
+                    prev["profile"] = "agy"
+                if agy_meta.get("cwd"):
+                    prev["cwd"] = agy_meta["cwd"]
+
         # Optional single-session registration (from `cc-hub register`)
         if register_entry is not None:
             reg_sid, reg_prof, reg_cwd = register_entry
@@ -1635,8 +2284,8 @@ def sync_all(
                 prev["last_seen"] = current_iso
                 prev["source"] = prev.get("source") or "register"
 
-        # Prune stale cache entries whose files no longer exist in jsonl_index
-        valid_paths = {str(p) for p, _ in jsonl_index.values()}
+        # Prune stale cache entries whose files no longer exist in jsonl_index or agy transcripts
+        valid_paths = {str(p) for p, _ in jsonl_index.values()} | agy_valid_paths
         stale_keys = [k for k in list(cache.keys()) if k not in valid_paths]
         for k in stale_keys:
             del cache[k]
@@ -1655,22 +2304,17 @@ def sync_all(
                 jsonl_index=jsonl_index,
                 cache=cache,
                 existing=rec,
+                agy_sessions=agy_sessions,
             )
-            live_marks = active_by_sid.get(sid, [])
-            is_active = len(live_marks) > 0
-            verified_alive = any(m["liveness_status"] == "verified_alive" for m in live_marks)
-            if not is_active:
-                liveness = "parked"
-            elif verified_alive:
-                liveness = "verified_alive"
-            else:
-                liveness = "sandbox_unknown"
+            is_active, verified_alive, liveness, active_pids = _resolve_liveness(
+                sid, active_by_sid, agy_live_sids
+            )
 
             rec.update(enriched)
             rec["active"] = is_active
             rec["verified_alive"] = verified_alive
             rec["liveness"] = liveness
-            rec["active_pids"] = [m["pid"] for m in live_marks]
+            rec["active_pids"] = active_pids
             tracked_items.append(dict(rec))
 
         # Sort tracked_items: active first, then mtime desc
@@ -1679,32 +2323,35 @@ def sync_all(
             reverse=True,
         )
 
-        # Build Top 100 Recent sessions sorted by st_mtime_ns desc
-        sorted_jsonl = sorted(
-            jsonl_index.items(),
-            key=lambda kv: kv[1][1].st_mtime_ns,
-            reverse=True,
-        )[:RECENT_LIMIT]
+        # Build Top 100 Recent sessions across Claude Code and AGY sorted by mtime desc
+        recent_candidates: List[Tuple[float, str, str, str, Any]] = []
+        for (prof, sid), (path, st) in jsonl_index.items():
+            recent_candidates.append((float(st.st_mtime), "jsonl", prof, sid, (path, st)))
+        for sid, agy_meta in agy_sessions.items():
+            recent_candidates.append(
+                (float(agy_meta.get("mtime") or 0.0), "agy", "agy", sid, agy_meta)
+            )
+        recent_candidates.sort(key=lambda item: item[0], reverse=True)
 
         recent_items: List[Dict[str, Any]] = []
-        for (prof, sid), (path, st) in sorted_jsonl:
-            meta, _ = get_cached_or_parse(cache, path, sid, st)
-            t_rec = tracked.get(sid) if isinstance(tracked.get(sid), dict) else None
-            live_marks = active_by_sid.get(sid, [])
-            is_active = len(live_marks) > 0
-            verified_alive = any(m["liveness_status"] == "verified_alive" for m in live_marks)
-            if not is_active:
-                liveness = "parked"
-            elif verified_alive:
-                liveness = "verified_alive"
+        for ts_val, kind, prof, sid, payload_obj in recent_candidates[:RECENT_LIMIT]:
+            if kind == "jsonl":
+                path, st = payload_obj
+                meta, _ = get_cached_or_parse(cache, path, sid, st)
+                mtime = float(meta.get("mtime") or st.st_mtime)
             else:
-                liveness = "sandbox_unknown"
+                meta = payload_obj
+                mtime = float(meta.get("mtime") or ts_val)
+
+            t_rec = tracked.get(sid) if isinstance(tracked.get(sid), dict) else None
+            is_active, verified_alive, liveness, _ = _resolve_liveness(
+                sid, active_by_sid, agy_live_sids
+            )
 
             cwd = (meta.get("cwd") or "").strip() or (
                 (t_rec.get("cwd") or "").strip() if t_rec else ""
             ) or str(HOME)
-            mtime = float(meta.get("mtime") or st.st_mtime)
-            updated_at = meta.get("updated_at") or epoch_to_iso(mtime)
+            updated_at = meta.get("updated_at") or (epoch_to_iso(mtime) if mtime > 0 else "")
 
             recent_items.append(
                 {
@@ -1726,6 +2373,7 @@ def sync_all(
         sessions_out = {
             "version": 1,
             "updated_at": current_iso,
+            "agy_initial_imported": agy_initial_imported,
             "tracked": tracked,
         }
         atomic_write_text(
@@ -1809,10 +2457,6 @@ end run
 """
 
 
-def has_control_chars(s: str) -> bool:
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
-
-
 def cmd_open_url(argv: List[str]) -> int:
     if not argv:
         print("Usage: cc-hub open-url <url>", file=sys.stderr)
@@ -1844,7 +2488,7 @@ def cmd_open_url(argv: List[str]) -> int:
     sid = raw_sid.lower()
 
     raw_prof = (qs.get("profile") or ["default"])[0].strip()
-    if raw_prof not in ("default", "personal"):
+    if raw_prof not in ("default", "personal", "agy"):
         print(f"Invalid profile: {raw_prof!r}", file=sys.stderr)
         return 1
     profile = raw_prof
@@ -1853,6 +2497,12 @@ def cmd_open_url(argv: List[str]) -> int:
     target_dir = ""
     if raw_cwd and not has_control_chars(raw_cwd) and os.path.isdir(raw_cwd):
         target_dir = raw_cwd
+    elif profile == "agy":
+        agy_meta = find_single_agy(sid)
+        if agy_meta is not None:
+            agy_cwd = agy_meta.get("cwd", "")
+            if agy_cwd and not has_control_chars(agy_cwd) and os.path.isdir(agy_cwd):
+                target_dir = agy_cwd
     else:
         found = find_single_jsonl(sid, profile)
         if found is not None:
@@ -1864,21 +2514,21 @@ def cmd_open_url(argv: List[str]) -> int:
     if not target_dir:
         target_dir = str(HOME)
 
-    # Duplicate-launch guard: check live cc-active marks for matching sid
+    # Duplicate-launch guard: check live cc-active marks and AGY presence lock
     ps_pids = get_ps_pids()
     marks, _ = read_cc_active_marks(ps_pids)
-    for m in marks:
-        if m["sid"] == sid and m["alive"]:
-            res = subprocess.run(
-                ["/usr/bin/osascript", "-"],
-                input=APPLESCRIPT_ALREADY_OPEN,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            if res.returncode != 0 and res.stderr:
-                print(res.stderr.strip(), file=sys.stderr)
-            return 0
+    already_open = any(m["sid"] == sid and m["alive"] for m in marks) or is_agy_presence_locked(sid)
+    if already_open:
+        res = subprocess.run(
+            ["/usr/bin/osascript", "-"],
+            input=APPLESCRIPT_ALREADY_OPEN,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0 and res.stderr:
+            print(res.stderr.strip(), file=sys.stderr)
+        return 0
 
     res = subprocess.run(
         ["/usr/bin/osascript", "-", target_dir, sid, profile],
@@ -1901,7 +2551,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(
         prog="cc-hub",
-        description="Claude Code session hub, metadata cache, HTML dashboard, and Ghostty URL launcher.",
+        description="Claude Code & Antigravity CLI session hub, metadata cache, HTML dashboard, and Ghostty URL launcher.",
     )
     subparsers = parser.add_subparsers(dest="cmd")
 

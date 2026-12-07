@@ -97,6 +97,7 @@ info "Installing CLI tools to ~/.local/bin..."
 install_file "$SCRIPT_DIR/bin/cc-hub" "$HOME/.local/bin/cc-hub" 755
 install_file "$SCRIPT_DIR/bin/cc-park" "$HOME/.local/bin/cc-park" 755
 install_file "$SCRIPT_DIR/bin/cc-session-hook" "$HOME/.local/bin/cc-session-hook" 755
+install_file "$SCRIPT_DIR/bin/cc-agy-hook" "$HOME/.local/bin/cc-agy-hook" 755
 
 # ---- 3. Zsh module & accounts.json -> ~/.config/cc-session-hub ----------
 info "Installing zsh module and account template..."
@@ -154,10 +155,14 @@ for mod in git-account quick-buttons; do
 done
 
 PERSONAL_DIR="${CC_PERSONAL_DIR:-$HOME/.claude-personal}"
+AGY_PRESENT=0
+if [[ -d "$HOME/.gemini" ]] || command -v agy >/dev/null 2>&1; then
+  AGY_PRESENT=1
+fi
 
 info "Merging Claude Code settings.json and keybindings.json..."
 if command -v python3 >/dev/null 2>&1; then
-  DRY_RUN="$DRY_RUN" TS="$TS" PERSONAL_DIR="$PERSONAL_DIR" python3 - <<'PY'
+  DRY_RUN="$DRY_RUN" TS="$TS" PERSONAL_DIR="$PERSONAL_DIR" AGY_PRESENT="$AGY_PRESENT" python3 - <<'PY'
 import json
 import os
 import shutil
@@ -321,12 +326,70 @@ def merge_keybindings(path: Path) -> None:
         print(f"[cc-session-hub] [ok] unchanged: {path}")
 
 
+def merge_agy_hooks(path: Path) -> None:
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[cc-session-hub] WARN: skipping {path} (invalid JSON: {exc})")
+            return
+        if not isinstance(data, dict):
+            print(f"[cc-session-hub] WARN: skipping {path} (top-level JSON is not an object)")
+            return
+    else:
+        data = {}
+
+    desired_handler = {
+        "type": "command",
+        "command": "~/.local/bin/cc-agy-hook",
+        "timeout": 5,
+    }
+    changed = False
+    hub_cfg = data.get("cc-session-hub")
+    if hub_cfg is None:
+        data["cc-session-hub"] = {
+            "SessionStart": [dict(desired_handler)],
+            "PreInvocation": [dict(desired_handler)],
+        }
+        changed = True
+    elif isinstance(hub_cfg, dict):
+        for event in ("SessionStart", "PreInvocation"):
+            arr = hub_cfg.get(event)
+            if arr is None:
+                hub_cfg[event] = [dict(desired_handler)]
+                changed = True
+            elif isinstance(arr, list):
+                has_hook = any(
+                    isinstance(h, dict) and "cc-agy-hook" in str(h.get("command", ""))
+                    for h in arr
+                )
+                if not has_hook:
+                    arr.append(dict(desired_handler))
+                    changed = True
+            else:
+                print(f"[cc-session-hub] WARN: skipping {event} merge in {path} ({event} is not an array)")
+    else:
+        print(f"[cc-session-hub] WARN: skipping cc-session-hub merge in {path} (entry is not an object)")
+        return
+
+    if changed or not path.exists():
+        write_json_atomic(path, data)
+    else:
+        print(f"[cc-session-hub] [ok] unchanged: {path}")
+
+
 for cfg_dir in (home / ".claude", personal_dir):
     merge_settings(cfg_dir / "settings.json")
     merge_keybindings(cfg_dir / "keybindings.json")
+
+if os.environ.get("AGY_PRESENT") == "1":
+    merge_agy_hooks(home / ".gemini" / "config" / "hooks.json")
 PY
 else
   info "[dry-run] would merge settings.json and keybindings.json in ~/.claude and $PERSONAL_DIR"
+  if (( AGY_PRESENT )); then
+    info "[dry-run] would merge cc-session-hub into ~/.gemini/config/hooks.json"
+  fi
 fi
 
 # ---- 6. Ghostty config ---------------------------------------------------
