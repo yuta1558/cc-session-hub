@@ -7,7 +7,7 @@
 > - **Session Hub HTML Dashboard (`~/ClaudeSessions.html`) & `ghostty-claude://` URL Launcher (`GhosttyClaudeLauncher.app`)**: Track active/parked sessions by UUID across JSONL transcripts and AGY's read-only `conversation_summaries.db` + `presence/*.lock` + `annotations/*.pbtxt`, pin `💤 <Title>` on Ghostty tabs when exiting, resume in one click from the browser (`ccr` / Ghostty tab / clipboard), and safely bulk-close parked sessions (`cc-park`) while protecting your caller session (`my_ancestors`).
 > - **Claude Code UI Mods (`git-account` & `quick-buttons`)**: Add a per-session Git/GitHub identity switcher (`Ctrl+X G`, `/git-account`) and a prompt toolbar (auto `caffeinate` while thinking, completion chime/notification, screenshot path insert, double-tap `/compact` & `/clear`, Finder/Terminal/Memory openers).
 >
-> Quick start: `git clone <repo-url> && cd cc-session-hub && ./install.sh` (supports `--dry-run`).
+> Quick start: `git clone https://github.com/yuta1558/cc-session-hub.git && cd cc-session-hub && ./install.sh` (supports `--dry-run`).
 
 ---
 
@@ -114,7 +114,7 @@ flowchart LR
 ## クイックスタート
 
 ```bash
-git clone https://github.com/your-org/cc-session-hub.git
+git clone https://github.com/yuta1558/cc-session-hub.git
 cd cc-session-hub
 
 # 変更内容を事前確認したい場合
